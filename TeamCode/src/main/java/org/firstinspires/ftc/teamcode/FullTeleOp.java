@@ -14,13 +14,12 @@ import com.qualcomm.robotcore.hardware.Servo;
  * DRIVE:
  * Left stick       - drive / strafe
  * Right stick X    - turn
- * LB               - precision mode (0.3)
- * RB               - fast mode (0.8)
+ * LB               - precision mode (0.5)
  *
  * MECHANISMS:
  * L2               - intake at 100% power
  * R2               - shooter RPM control
- * Triangle         - actuate servo
+ * Triangle         - actuate servo approximately 50 degrees
  *
  * SHOOTER:
  * R2 = 0%   -> 0 RPM target
@@ -48,9 +47,8 @@ public class FullTeleOp extends LinearOpMode {
     // DRIVE SETTINGS
     // ------------------------------------------------------------
 
-    private static final double NORMAL_SPEED = 0.6;
-    private static final double PRECISION_SPEED = 0.3;
-    private static final double FAST_SPEED = 0.8;
+    private static final double NORMAL_SPEED = 0.8;
+    private static final double PRECISION_SPEED = 0.5;
 
     private static final double STRAFE_CORRECTION = 1.1;
     private static final double STICK_DEADZONE = 0.05;
@@ -62,7 +60,7 @@ public class FullTeleOp extends LinearOpMode {
 
     private static final double INTAKE_SPEED = 1.0;
 
-    // Treat very small accidental trigger readings as zero
+    // Ignore very small accidental trigger readings
     private static final double TRIGGER_DEADZONE = 0.05;
 
 
@@ -87,13 +85,15 @@ public class FullTeleOp extends LinearOpMode {
     /*
      * Servo.setPosition() uses a value from 0.0 to 1.0.
      *
-     * We do not yet know the exact servo model/range.
-     * 0.5 is therefore our INITIAL TEST position.
+     * Assuming approximately 180 degrees of servo travel:
      *
-     * We can adjust this after seeing how far the servo actually moves.
+     * 50 / 180 = 0.278
+     *
+     * This may need minor physical calibration depending
+     * on the exact servo model.
      */
     private static final double SERVO_REST_POSITION = 0.0;
-    private static final double SERVO_ACTUATED_POSITION = 0.5;
+    private static final double SERVO_ACTUATED_POSITION = 50.0 / 180.0;
 
 
     // ------------------------------------------------------------
@@ -108,7 +108,7 @@ public class FullTeleOp extends LinearOpMode {
     private DcMotor intake;
 
     /*
-     * DcMotorEx is used for the shooter because it gives us
+     * DcMotorEx is used for the shooter because it provides
      * setVelocity() and getVelocity().
      */
     private DcMotorEx shooter;
@@ -153,10 +153,7 @@ public class FullTeleOp extends LinearOpMode {
         // --------------------------------------------------------
 
         /*
-         * motor10 has no encoder wire.
-         *
-         * We therefore use RUN_WITHOUT_ENCODER and never attempt
-         * to reset or read an intake encoder.
+         * motor10 does not have an encoder wire.
          */
         intake = initIntakeMotor(
                 INTAKE_NAME,
@@ -169,14 +166,11 @@ public class FullTeleOp extends LinearOpMode {
         // --------------------------------------------------------
 
         /*
-         * motor11 HAS its encoder connected.
-         *
-         * RUN_USING_ENCODER allows the REV Hub to perform
-         * closed-loop velocity control.
+         * Shooter direction reversed based on testing.
          */
         shooter = initShooterMotor(
                 SHOOTER_NAME,
-                DcMotorSimple.Direction.FORWARD
+                DcMotorSimple.Direction.REVERSE
         );
 
 
@@ -189,7 +183,6 @@ public class FullTeleOp extends LinearOpMode {
                 SERVO_NAME
         );
 
-        // Begin with the servo in its resting position
         servo0.setPosition(SERVO_REST_POSITION);
 
 
@@ -203,8 +196,8 @@ public class FullTeleOp extends LinearOpMode {
         telemetry.addLine("--- Drive ---");
         telemetry.addLine("Left stick: drive / strafe");
         telemetry.addLine("Right stick X: turn");
-        telemetry.addLine("LB: precision (0.3)");
-        telemetry.addLine("RB: fast (0.8)");
+        telemetry.addLine("LB: precision (0.5)");
+        telemetry.addLine("Normal speed: 0.8");
 
         telemetry.addLine("");
 
@@ -260,15 +253,12 @@ public class FullTeleOp extends LinearOpMode {
 
     private void updateDrive() {
 
-        // FTC joystick Y axis is inverted
         double y = -gamepad1.left_stick_y;
 
-        // Slight mecanum strafe compensation
         double x =
                 gamepad1.left_stick_x
                         * STRAFE_CORRECTION;
 
-        // Right stick controls rotation
         double rotation =
                 gamepad1.right_stick_x;
 
@@ -311,18 +301,10 @@ public class FullTeleOp extends LinearOpMode {
         double speed;
         String mode;
 
-        /*
-         * Precision wins if both bumpers are held.
-         */
         if (gamepad1.left_bumper) {
 
             speed = PRECISION_SPEED;
             mode = "Precision";
-
-        } else if (gamepad1.right_bumper) {
-
-            speed = FAST_SPEED;
-            mode = "Fast";
 
         } else {
 
@@ -442,12 +424,7 @@ public class FullTeleOp extends LinearOpMode {
     private void updateIntake() {
 
         /*
-         * L2 controls the intake.
-         *
-         * For now this is ON/OFF:
-         *
-         * L2 released -> 0%
-         * L2 pressed  -> 100%
+         * L2 controls the intake as an ON/OFF control.
          */
         boolean intakeHeld =
                 gamepad1.left_trigger
@@ -461,12 +438,7 @@ public class FullTeleOp extends LinearOpMode {
         intake.setPower(intakePower);
 
 
-        // --------------------------------------------------------
-        // INTAKE TELEMETRY
-        // --------------------------------------------------------
-
         telemetry.addLine("");
-
         telemetry.addLine("--- Intake ---");
 
         telemetry.addData(
@@ -480,11 +452,6 @@ public class FullTeleOp extends LinearOpMode {
                 "Power %.2f",
                 intakePower
         );
-
-        /*
-         * No encoder telemetry here because motor10
-         * does not have an encoder connected.
-         */
     }
 
 
@@ -495,17 +462,16 @@ public class FullTeleOp extends LinearOpMode {
     private void updateShooter() {
 
         /*
-         * R2 is an analog trigger from 0.0 to 1.0.
+         * R2 controls shooter target RPM.
          */
         double shooterTrigger =
                 gamepad1.right_trigger;
 
 
-        /*
-         * Remove tiny accidental trigger readings.
-         *
-         * Then rescale the usable trigger range back to 0 -> 1.
-         */
+        // --------------------------------------------------------
+        // TRIGGER DEADZONE
+        // --------------------------------------------------------
+
         if (shooterTrigger < TRIGGER_DEADZONE) {
 
             shooterTrigger = 0.0;
@@ -519,7 +485,7 @@ public class FullTeleOp extends LinearOpMode {
 
 
         // --------------------------------------------------------
-        // CALCULATE TARGET RPM
+        // TARGET RPM
         // --------------------------------------------------------
 
         double targetRPM =
@@ -528,11 +494,7 @@ public class FullTeleOp extends LinearOpMode {
 
 
         /*
-         * DcMotorEx.setVelocity() uses encoder ticks per second.
-         *
-         * Convert:
-         *
-         * RPM -> revolutions/sec -> ticks/sec
+         * Convert RPM to encoder ticks per second.
          */
         double targetTicksPerSecond =
                 (targetRPM / 60.0)
@@ -549,7 +511,7 @@ public class FullTeleOp extends LinearOpMode {
 
 
         // --------------------------------------------------------
-        // MEASURE ACTUAL RPM
+        // ACTUAL RPM
         // --------------------------------------------------------
 
         double actualTicksPerSecond =
@@ -560,14 +522,12 @@ public class FullTeleOp extends LinearOpMode {
                         / SHOOTER_TICKS_PER_REV)
                         * 60.0;
 
-
         /*
-         * Display positive RPM regardless of which physical
-         * motor direction we eventually choose.
+         * Shooter direction is reversed, so use absolute value
+         * when displaying RPM.
          */
         actualRPM =
                 Math.abs(actualRPM);
-
 
         double rpmError =
                 targetRPM - actualRPM;
@@ -578,7 +538,6 @@ public class FullTeleOp extends LinearOpMode {
         // --------------------------------------------------------
 
         telemetry.addLine("");
-
         telemetry.addLine("--- Shooter ---");
 
         telemetry.addData(
@@ -622,10 +581,11 @@ public class FullTeleOp extends LinearOpMode {
         /*
          * PS5 Triangle = gamepad1.y
          *
-         * For the first test:
+         * Hold Triangle:
+         * servo moves approximately 50 degrees.
          *
-         * Hold Triangle -> actuated position
-         * Release       -> rest position
+         * Release Triangle:
+         * servo returns to rest.
          */
         boolean servoActuated =
                 gamepad1.y;
@@ -640,12 +600,7 @@ public class FullTeleOp extends LinearOpMode {
         );
 
 
-        // --------------------------------------------------------
-        // SERVO TELEMETRY
-        // --------------------------------------------------------
-
         telemetry.addLine("");
-
         telemetry.addLine("--- Servo ---");
 
         telemetry.addData(
@@ -657,14 +612,14 @@ public class FullTeleOp extends LinearOpMode {
 
         telemetry.addData(
                 "Servo [" + SERVO_NAME + "]",
-                "Position %.2f",
+                "Position %.3f",
                 servoPosition
         );
     }
 
 
     // ============================================================
-    // MOTOR INITIALIZATION
+    // DRIVE MOTOR INITIALIZATION
     // ============================================================
 
     private DcMotor initDriveMotor(
@@ -698,10 +653,12 @@ public class FullTeleOp extends LinearOpMode {
     }
 
 
+    // ============================================================
+    // INTAKE INITIALIZATION
+    // ============================================================
+
     /*
-     * Intake initialization.
-     *
-     * NO ENCODER.
+     * motor10 has no encoder wire.
      */
     private DcMotor initIntakeMotor(
             String name,
@@ -730,11 +687,10 @@ public class FullTeleOp extends LinearOpMode {
     }
 
 
-    /*
-     * Shooter initialization.
-     *
-     * DcMotorEx allows direct encoder velocity control.
-     */
+    // ============================================================
+    // SHOOTER INITIALIZATION
+    // ============================================================
+
     private DcMotorEx initShooterMotor(
             String name,
             DcMotorSimple.Direction direction
@@ -750,18 +706,12 @@ public class FullTeleOp extends LinearOpMode {
                 direction
         );
 
-        /*
-         * Velocity regulation requires encoder feedback.
-         */
         motor.setMode(
                 DcMotor.RunMode.RUN_USING_ENCODER
         );
 
         /*
-         * FLOAT is intentional for the shooter.
-         *
-         * When R2 is released, the flywheel can coast down rather
-         * than aggressively electrically braking.
+         * Allow the shooter wheel to coast down naturally.
          */
         motor.setZeroPowerBehavior(
                 DcMotor.ZeroPowerBehavior.FLOAT
@@ -790,7 +740,7 @@ public class FullTeleOp extends LinearOpMode {
 
 
     // ============================================================
-    // DEADZONE FUNCTION
+    // DEADZONE
     // ============================================================
 
     private static double applyDeadzone(
