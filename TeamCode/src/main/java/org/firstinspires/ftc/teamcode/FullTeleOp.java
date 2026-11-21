@@ -545,7 +545,7 @@ public class FullTeleOp extends LinearOpMode {
          * rather than clockwise, change FORWARD to REVERSE.
          */
         servo10.setDirection(
-                Servo.Direction.FORWARD
+                Servo.Direction.REVERSE
         );
 
         servo10.setPosition(
