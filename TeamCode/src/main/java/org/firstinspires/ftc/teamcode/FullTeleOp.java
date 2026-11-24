@@ -16,7 +16,6 @@ import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
-
 import org.firstinspires.ftc.vision.VisionPortal;
 import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection;
 import org.firstinspires.ftc.vision.apriltag.AprilTagDetection;
@@ -24,2498 +23,864 @@ import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor;
 
 import java.util.List;
 
-
-/*
- * ================================================================
- * FULL TELEOP
- * ================================================================
+/**
+ * FullTeleOp - FTC SDK 12
  *
- * DRIVE
- * Left stick       = drive / strafe
- * Right stick X    = rotate
- * LB               = precision mode (50%)
- * Normal           = 80%
+ * Manual: left stick = forward/strafe, right stick X = turn; LB = 50% precision.
+ * L2 = intake; R2 = analog shooter until Square has been used, then 3700-RPM on/off.
+ * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
+ * Hold Square = AprilTag HIVE alignment (releasing restores manual/hold).
+ * At neutral sticks, Pinpoint position hold engages after the robot settles.
  *
- * MECHANISMS
- * L2               = intake at 100%
- * R2               = shooter RPM
- * Triangle         = servo0 approximately 50 degrees
- * Circle           = servo10 approximately 90 degrees
- *
- * AUTOMATION
- * Hold Square      = align to nearest valid HIVE AprilTag cluster
- *
- * AFTER SQUARE HAS BEEN USED
- * R2 becomes:
- * released         = shooter off
- * pressed > 5%     = fixed 3700 RPM
- *
- * ODOMETRY HOLD
- * When the driver stops commanding movement, Pinpoint records
- * that location and automatically attempts to hold it.
- *
- * DRIVE PRIORITY
- * 1. Square AprilTag alignment
- * 2. Manual driver control
- * 3. Pinpoint position hold
+ * ODOMETRY WIRING WORKAROUND: The physical forward pod is connected to the
+ * Pinpoint Y input, and the lateral pod is connected to Pinpoint X.
+ * This OpMode reconstructs odometry from raw encoder ticks and IMU heading,
+ * swaps those two channels in software, and compensates for pod locations.
+ * Position hold is enabled, but uses conservative power and fault limits.
  */
 @TeleOp(name = "Full TeleOp", group = "One")
 public class FullTeleOp extends LinearOpMode {
 
-
     // ============================================================
-    // HARDWARE CONFIGURATION NAMES
+    // HARDWARE NAMES - MUST MATCH DRIVER STATION CONFIGURATION
     // ============================================================
-
-    private static final String FRONT_LEFT_NAME  = "motor0";
-    private static final String BACK_LEFT_NAME   = "motor1";
-    private static final String FRONT_RIGHT_NAME = "motor2";
-    private static final String BACK_RIGHT_NAME  = "motor3";
-
+    private static final String FL_NAME = "motor0";
+    private static final String BL_NAME = "motor1";
+    private static final String FR_NAME = "motor2";
+    private static final String BR_NAME = "motor3";
     private static final String INTAKE_NAME = "motor10";
     private static final String SHOOTER_NAME = "motor11";
-
-    private static final String SERVO_NAME = "servo0";
-    private static final String LARGE_TRIGGER_SERVO_NAME = "servo10";
-
+    private static final String SERVO0_NAME = "servo0";
+    private static final String SERVO10_NAME = "servo10";
     private static final String ODOMETRY_NAME = "odometry";
-
     private static final String CAMERA_NAME = "Webcam 1";
 
-
     // ============================================================
-    // DRIVE SETTINGS
+    // NORMAL DRIVE AND MECHANISMS
     // ============================================================
-
     private static final double NORMAL_SPEED = 0.80;
     private static final double PRECISION_SPEED = 0.50;
-
     private static final double STRAFE_CORRECTION = 1.10;
-
     private static final double STICK_DEADZONE = 0.05;
     private static final double TRIGGER_DEADZONE = 0.05;
-
-
-    // ============================================================
-    // INTAKE SETTINGS
-    // ============================================================
-
-    private static final double INTAKE_SPEED = 1.0;
-
-
-    // ============================================================
-    // SHOOTER SETTINGS
-    // ============================================================
-
     private static final double SHOOTER_MAX_RPM = 6000.0;
-
-    /*
-     * 6000 RPM goBILDA 5203 motor:
-     * 28 encoder ticks per revolution.
-     */
     private static final double SHOOTER_TICKS_PER_REV = 28.0;
-
-
-    // ============================================================
-    // APRILTAG SHOOTING RPM - ADJUST HERE IF NEEDED
-    // ============================================================
-
-    /*
-     * Once Square has been used, pressing R2 at ANY amount above
-     * the deadzone commands exactly this RPM.
-     */
     private static final double APRILTAG_SHOOTER_RPM = 3700.0;
-
-
-    // ============================================================
-    // SERVO0 - TRIANGLE
-    // ============================================================
-
-    private static final double SERVO_REST_POSITION = 0.0;
-
-    /*
-     * Approximately 50 degrees assuming ~180 degrees total travel.
-     */
-    private static final double SERVO_ACTUATED_POSITION =
-            50.0 / 180.0;
-
+    private static final double SERVO0_REST = 0.0;
+    private static final double SERVO0_PRESSED = 50.0 / 180.0;
+    private static final double SERVO10_REST = 0.0;
+    private static final double SERVO10_PRESSED = 90.0 / 180.0;
 
     // ============================================================
-    // SERVO10 - CIRCLE - LARGE SHOOTER TRIGGER
+    // SOFTWARE-REWIRED PINPOINT LOCALIZER - ADJUST HERE
     // ============================================================
+    // X connector actually receives your LEFT/RIGHT pod.
+    // Y connector actually receives your FORWARD/BACK pod.
+    // We read the RAW encoder ticks and assign them to the correct axes.
+    // This cannot be fixed by EncoderDirection alone.
+    //
+    // Measured pod locations relative to robot center:
+    //   FORWARD pod: 156 mm behind, 95 mm RIGHT  (y = -0.095 m)
+    //   STRAFE pod:  156 mm behind, 90 mm LEFT   (x = -0.156 m)
+    // Only the lateral position of the forward pod and the fore-aft
+    // position of the strafe pod matter for rotation compensation.
+    private static final double FORWARD_POD_RIGHT_M = 0.095;
+    private static final double FORWARD_POD_BEHIND_M = 0.156;
+    private static final double STRAFE_POD_LEFT_M = 0.090;
+    private static final double STRAFE_POD_BEHIND_M = 0.156;
 
-    private static final double LARGE_TRIGGER_REST_POSITION = 0.0;
+    // Assumes your existing goBILDA 4-Bar pods (19.89436789 ticks/mm).
+    // If your actual pod model is SWINGARM, this number MUST be changed.
+    private static final double POD_TICKS_PER_METER = 19894.36789;
 
-    /*
-     * Approximately 90 degrees assuming ~180 degrees total travel.
-     */
-    private static final double LARGE_TRIGGER_ACTUATED_POSITION =
-            90.0 / 180.0;
+    // Based on your observed directions:
+    //  Pinpoint Y increases when robot drives forward -> +1 for forward.
+    //  Pinpoint X increases when robot drives right -> -1 for left.
+    // These apply to RAW counters (no firmware direction transformation).
+    private static final double RAW_FORWARD_SIGN = 1.0;
+    private static final double RAW_LEFT_SIGN = -1.0;
 
+    private static final boolean ENABLE_POSITION_HOLD = true;
 
-    // ============================================================
-    // PINPOINT PHYSICAL OFFSETS
-    // ============================================================
+    // Do not start hold until the driver has deliberately moved at least
+    // once after START. This lets the driver first inspect telemetry.
+    private static final boolean HOLD_REQUIRE_MANUAL_DRIVE_FIRST = true;
 
-    /*
-     * MEASURED ON YOUR ROBOT:
-     *
-     * X / forward pod:
-     * 90 mm LEFT of the robot's front-back center axis.
-     *
-     * Left = positive
-     */
-    private static final double PINPOINT_X_POD_OFFSET_MM = 90.0;
-
-
-    /*
-     * Y / strafe pod:
-     * 156 mm BEHIND the robot's left-right center axis.
-     *
-     * Behind = negative
-     */
-    private static final double PINPOINT_Y_POD_OFFSET_MM = -156.0;
-
-
-    // ============================================================
-    // ODOMETRY HOLD SETTINGS
-    // ============================================================
-
-    /*
-     * Absolute maximum correction power.
-     *
-     * The controller usually uses much less than 80%.
-     * 80% is simply the hard upper limit.
-     */
-    private static final double ODOMETRY_MAX_POWER = 0.80;
-
-
-    /*
-     * Translation correction gain.
-     *
-     * Error is in meters.
-     */
-    private static final double ODOMETRY_TRANSLATION_KP = 2.5;
-
-
-    /*
-     * Heading correction gain.
-     *
-     * Error is in degrees.
-     */
-    private static final double ODOMETRY_HEADING_KP = 0.025;
-
-
-    /*
-     * Ignore very small displacement/noise.
-     */
-    private static final double ODOMETRY_POSITION_TOLERANCE_M = 0.010;
-    private static final double ODOMETRY_HEADING_TOLERANCE_DEG = 1.0;
-
-
-    /*
-     * Safety:
-     *
-     * If Pinpoint suddenly claims an enormous displacement,
-     * stop instead of trying to race back.
-     */
-    private static final double ODOMETRY_MAX_RECOVERY_DISTANCE_M = 0.50;
-    private static final double ODOMETRY_MAX_RECOVERY_HEADING_DEG = 45.0;
-
+    // Reject physically implausible one-update jumps or stale updates.
+    private static final double ODO_MAX_FRAME_TRAVEL_M = 0.10;
+    private static final double ODO_MAX_FRAME_TURN_DEG = 20.0;
+    private static final double ODO_MAX_FRAME_SECONDS = 0.25;
+    private static final double ODO_VELOCITY_ALPHA = 0.22;
 
     // ============================================================
-    // APRILTAG SHOOTING POSITION - ADJUST THESE
+    // STABLE POSITION HOLD - ADJUST THESE FOR FUTURE TUNING
     // ============================================================
+    // These are intentionally LOW for initial testing. Not 80% power.
+    private static final double HOLD_TRANSLATION_KP = 0.65;  // power per meter
+    private static final double HOLD_TRANSLATION_KD = 0.20;  // power per (meter/second)
+    private static final double HOLD_HEADING_KP = 0.006;     // power per degree
+    private static final double HOLD_HEADING_KD = 0.003;     // power per (degree/second)
+    private static final double HOLD_MAX_TRANSLATION = 0.09;
+    private static final double HOLD_MAX_TURN = 0.06;
+    private static final double HOLD_MAX_WHEEL_POWER = 0.12;
+    private static final double HOLD_SLEW_PER_LOOP = 0.009;
 
-    /*
-     * THESE ARE THE MAIN VALUES TO CHANGE WHILE TESTING.
-     *
-     * Your measured successful position:
-     *
-     * X right   = 0.188 m
-     * Y forward = 1.604 m
-     * Range     = 1.612 m
-     *
-     * The target was therefore somewhat to the camera's right.
-     */
+    private static final double HOLD_POSITION_TOLERANCE_M = 0.025;
+    private static final double HOLD_HEADING_TOLERANCE_DEG = 2.5;
+    private static final double HOLD_SETTLE_SECONDS = 0.35;
+    private static final double HOLD_CAPTURE_MAX_SPEED_MPS = 0.045;
+    private static final double HOLD_CAPTURE_MAX_TURN_DPS = 5.0;
 
+    // Fail closed rather than repeatedly chasing a bad reading.
+    private static final double HOLD_MAX_DISPLACEMENT_M = 0.15;
+    private static final double HOLD_MAX_HEADING_ERROR_DEG = 15.0;
+    private static final double HOLD_MAX_CORRECTION_SECONDS = 2.5;
+    private static final double HOLD_GROWTH_CHECK_SECONDS = 0.40;
+    private static final double HOLD_UNEXPECTED_GROWTH_M = 0.030;
+
+    // ============================================================
+    // APRILTAG SHOOTING POSITION - CHANGE THESE AFTER TESTING
+    // ============================================================
+    // The camera's measured, known-good target pose:
     private static final double TAG_TARGET_X_M = 0.188;
-
     private static final double TAG_TARGET_Y_M = 1.604;
-
     private static final double TAG_TARGET_RANGE_M = 1.612;
-
-
-    /*
-     * We did not record the successful Yaw value yet.
-     *
-     * START WITH ZERO.
-     *
-     * When you manually place the robot at the known-good
-     * shooting position, record Yaw from telemetry and replace
-     * this value.
-     */
+    // Replace 0 with the measured yaw at the known-good shooting position.
     private static final double TAG_TARGET_YAW_DEG = 0.0;
-
-
-    /*
-     * Automatically calculated desired bearing based on your
-     * measured X and Y position.
-     *
-     * Current value is approximately -6.685 degrees.
-     */
     private static final double TAG_TARGET_BEARING_DEG =
-            -Math.toDegrees(
-                    Math.atan2(
-                            TAG_TARGET_X_M,
-                            TAG_TARGET_Y_M
-                    )
-            );
+            -Math.toDegrees(Math.atan2(TAG_TARGET_X_M, TAG_TARGET_Y_M));
 
-
-    // ============================================================
-    // APRILTAG CONTROL TUNING
-    // ============================================================
-
-    /*
-     * These determine HOW AGGRESSIVELY the robot moves.
-     *
-     * Do NOT change these merely to change the desired
-     * shooting position.
-     */
+    // Vision gains/speed limits: separate from shooting-position settings.
     private static final double TAG_RANGE_KP = 0.80;
     private static final double TAG_BEARING_KP = 0.012;
     private static final double TAG_YAW_KP = 0.015;
-
-
-    /*
-     * Conservative first-test speed limits.
-     *
-     * These prevent the robot from charging toward the wall.
-     */
     private static final double TAG_MAX_DRIVE = 0.22;
     private static final double TAG_MAX_STRAFE = 0.20;
     private static final double TAG_MAX_TURN = 0.16;
-
     private static final double TAG_MAX_WHEEL_POWER = 0.28;
-
-
-    // ============================================================
-    // APRILTAG POSITION TOLERANCES
-    // ============================================================
-
-    /*
-     * Once errors are smaller than these values,
-     * that axis stops correcting.
-     */
     private static final double TAG_RANGE_TOLERANCE_M = 0.025;
     private static final double TAG_BEARING_TOLERANCE_DEG = 1.5;
     private static final double TAG_YAW_TOLERANCE_DEG = 2.0;
-
-
-    // ============================================================
-    // APRILTAG FILTERING
-    // ============================================================
-
-    /*
-     * Require several consecutive valid frames before moving.
-     */
     private static final int TAG_FRAMES_TO_LOCK = 3;
-
-
-    /*
-     * Exponential moving average.
-     *
-     * Smaller = smoother
-     * Larger = faster response
-     */
     private static final double TAG_FILTER_ALPHA = 0.30;
-
-
-    /*
-     * Short camera dropout:
-     * briefly continue at heavily reduced power.
-     */
     private static final double TAG_DROPOUT_GRACE_SEC = 0.25;
-
-
-    /*
-     * If the target disappears longer than this,
-     * completely release it and reacquire.
-     */
     private static final double TAG_FULL_REACQUIRE_SEC = 0.80;
-
-
-    /*
-     * Candidate lock must remain relatively continuous.
-     */
     private static final double TAG_INITIAL_FRAME_GAP_SEC = 0.20;
-
-
-    // ============================================================
-    // APRILTAG SANITY LIMITS
-    // ============================================================
-
     private static final double TAG_MIN_RANGE_M = 0.40;
     private static final double TAG_MAX_RANGE_M = 3.00;
-
-
-    /*
-     * Once locked, reject massive one-frame jumps.
-     */
     private static final double TAG_MAX_RANGE_JUMP_M = 0.35;
     private static final double TAG_MAX_BEARING_JUMP_DEG = 12.0;
     private static final double TAG_MAX_YAW_JUMP_DEG = 15.0;
 
-
     // ============================================================
-    // HARDWARE OBJECTS
+    // HARDWARE AND STATE
     // ============================================================
-
-    private DcMotor frontLeft;
-    private DcMotor backLeft;
-    private DcMotor frontRight;
-    private DcMotor backRight;
-
-    private DcMotor intake;
-
+    private DcMotor frontLeft, backLeft, frontRight, backRight, intake;
     private DcMotorEx shooter;
-
-    private Servo servo0;
-    private Servo servo10;
-
+    private Servo servo0, servo10;
     private GoBildaPinpointDriver pinpoint;
-
     private AprilTagProcessor aprilTag;
     private VisionPortal visionPortal;
-
-
-    // ============================================================
-    // ODOMETRY HOLD STATE
-    // ============================================================
-
-    private boolean holdTargetValid = false;
-
-    private double holdX = 0.0;
-    private double holdY = 0.0;
-    private double holdHeadingDeg = 0.0;
-
-
-    // ============================================================
-    // APRILTAG STATE
-    // ============================================================
-
     private final ElapsedTime runtime = new ElapsedTime();
 
-    /*
-     * Once Square has been held, this remains true for the rest
-     * of the current TeleOp.
-     *
-     * R2 then becomes a fixed 3700 RPM enable.
-     */
     private boolean aprilTagShotMode = false;
-
-
     private boolean squareWasHeld = false;
 
+    // Corrected world pose (field X forward, Y left, heading CCW).
+    private double correctedX = 0.0;
+    private double correctedY = 0.0;
+    private double correctedHeadingRad = 0.0;
+    private double correctedVelX = 0.0;
+    private double correctedVelY = 0.0;
+    private double correctedTurnDps = 0.0;
+    private boolean correctedOdoInitialized = false;
+    private boolean correctedOdoReady = false;
+    private int previousPinpointX, previousPinpointY;
+    private double previousHeadingRad, previousOdoTime;
+    private String odoMessage = "Not initialized";
+    private boolean manualDriveSeen = false;
+
+    // Position-hold state (target is captured only after settling).
+    private boolean holdTargetValid = false;
+    private boolean holdFaultLatched = false;
+    private double holdX, holdY, holdHeadingDeg;
+    private double settleStart = -1.0;
+    private double correctionStart = -1.0;
+    private double correctionStartError = 0.0;
+    private double lastHoldFL, lastHoldBL, lastHoldFR, lastHoldBR;
+
+    // Vision state.
     private boolean tagLocked = false;
     private boolean tagFilterInitialized = false;
-
     private int tagConsecutiveFrames = 0;
-
     private String candidateClusterName = null;
     private String lockedClusterName = null;
-
     private double lastTagSeenTime = -100.0;
-
-
-    private double filteredTagX = 0.0;
-    private double filteredTagY = 0.0;
-
-    private double filteredTagRange = 0.0;
-    private double filteredTagBearing = 0.0;
-    private double filteredTagYaw = 0.0;
-
-
-    // ============================================================
-    // MAIN
-    // ============================================================
+    private double tagX, tagY, tagRange, tagBearing, tagYaw;
 
     @Override
     public void runOpMode() {
+        frontLeft = initDriveMotor(FL_NAME, DcMotorSimple.Direction.REVERSE);
+        backLeft = initDriveMotor(BL_NAME, DcMotorSimple.Direction.REVERSE);
+        frontRight = initDriveMotor(FR_NAME, DcMotorSimple.Direction.FORWARD);
+        backRight = initDriveMotor(BR_NAME, DcMotorSimple.Direction.FORWARD);
 
+        intake = hardwareMap.get(DcMotor.class, INTAKE_NAME);
+        intake.setDirection(DcMotorSimple.Direction.FORWARD);
+        intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER); // no encoder cable
+        intake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
 
-        // --------------------------------------------------------
-        // DRIVETRAIN
-        // --------------------------------------------------------
+        shooter = hardwareMap.get(DcMotorEx.class, SHOOTER_NAME);
+        shooter.setDirection(DcMotorSimple.Direction.REVERSE);
+        shooter.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        shooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
 
-        frontLeft = initDriveMotor(
-                FRONT_LEFT_NAME,
-                DcMotorSimple.Direction.REVERSE
-        );
+        servo0 = hardwareMap.get(Servo.class, SERVO0_NAME);
+        servo0.setPosition(SERVO0_REST);
 
-        backLeft = initDriveMotor(
-                BACK_LEFT_NAME,
-                DcMotorSimple.Direction.REVERSE
-        );
+        servo10 = hardwareMap.get(Servo.class, SERVO10_NAME);
+        servo10.setDirection(Servo.Direction.REVERSE); // opposite direction, as requested
+        servo10.setPosition(SERVO10_REST);
 
-        frontRight = initDriveMotor(
-                FRONT_RIGHT_NAME,
-                DcMotorSimple.Direction.FORWARD
-        );
-
-        backRight = initDriveMotor(
-                BACK_RIGHT_NAME,
-                DcMotorSimple.Direction.FORWARD
-        );
-
-
-        // --------------------------------------------------------
-        // INTAKE
-        // --------------------------------------------------------
-
-        intake = hardwareMap.get(
-                DcMotor.class,
-                INTAKE_NAME
-        );
-
-        intake.setDirection(
-                DcMotorSimple.Direction.FORWARD
-        );
-
-        /*
-         * No encoder wire is attached to motor10.
-         */
-        intake.setMode(
-                DcMotor.RunMode.RUN_WITHOUT_ENCODER
-        );
-
-        intake.setZeroPowerBehavior(
-                DcMotor.ZeroPowerBehavior.BRAKE
-        );
-
-
-        // --------------------------------------------------------
-        // SHOOTER
-        // --------------------------------------------------------
-
-        shooter = hardwareMap.get(
-                DcMotorEx.class,
-                SHOOTER_NAME
-        );
-
-        shooter.setDirection(
-                DcMotorSimple.Direction.REVERSE
-        );
-
-        shooter.setMode(
-                DcMotor.RunMode.RUN_USING_ENCODER
-        );
-
-        shooter.setZeroPowerBehavior(
-                DcMotor.ZeroPowerBehavior.FLOAT
-        );
-
-
-        // --------------------------------------------------------
-        // SERVO0
-        // --------------------------------------------------------
-
-        servo0 = hardwareMap.get(
-                Servo.class,
-                SERVO_NAME
-        );
-
-        servo0.setPosition(
-                SERVO_REST_POSITION
-        );
-
-
-        // --------------------------------------------------------
-        // SERVO10
-        // --------------------------------------------------------
-
-        servo10 = hardwareMap.get(
-                Servo.class,
-                LARGE_TRIGGER_SERVO_NAME
-        );
-
-        /*
-         * If physical testing shows this moves counter-clockwise
-         * rather than clockwise, change FORWARD to REVERSE.
-         */
-        servo10.setDirection(
-                Servo.Direction.REVERSE
-        );
-
-        servo10.setPosition(
-                LARGE_TRIGGER_REST_POSITION
-        );
-
-
-        // --------------------------------------------------------
-        // PINPOINT
-        // --------------------------------------------------------
-
-        pinpoint = hardwareMap.get(
-                GoBildaPinpointDriver.class,
-                ODOMETRY_NAME
-        );
-
+        pinpoint = hardwareMap.get(GoBildaPinpointDriver.class, ODOMETRY_NAME);
         configurePinpoint();
-
-
-        // --------------------------------------------------------
-        // APRILTAG CAMERA
-        // --------------------------------------------------------
-
         initAprilTag();
 
-
-        // --------------------------------------------------------
-        // READY TELEMETRY
-        // --------------------------------------------------------
-
         telemetry.addLine("FULL TELEOP READY");
-        telemetry.addLine("");
-
-        telemetry.addLine("--- Drive ---");
-        telemetry.addLine("Left stick = drive / strafe");
-        telemetry.addLine("Right stick = turn");
-        telemetry.addLine("LB = precision");
-
-        telemetry.addLine("");
-
-        telemetry.addLine("--- Mechanisms ---");
-        telemetry.addLine("L2 = intake");
-        telemetry.addLine("R2 = shooter");
-        telemetry.addLine("Triangle = servo0");
-        telemetry.addLine("Circle = servo10");
-
-        telemetry.addLine("");
-
-        telemetry.addLine("--- Automation ---");
-        telemetry.addLine("Hold Square = HIVE alignment");
-
-        telemetry.addLine("");
-
-        telemetry.addData(
-                "Tag Target Range",
-                "%.3f m",
-                TAG_TARGET_RANGE_M
-        );
-
-        telemetry.addData(
-                "Tag Target Bearing",
-                "%.2f deg",
-                TAG_TARGET_BEARING_DEG
-        );
-
-        telemetry.addData(
-                "Tag Target Yaw",
-                "%.2f deg",
-                TAG_TARGET_YAW_DEG
-        );
-
-        telemetry.addData(
-                "Auto Shot RPM",
-                "%.0f",
-                APRILTAG_SHOOTER_RPM
-        );
-
+        telemetry.addLine("Left stick drive/strafe; right stick turn; LB precision");
+        telemetry.addLine("L2 intake; R2 shooter; Triangle servo0; Circle servo10");
+        telemetry.addLine("Hold Square = HIVE align; afterwards R2 = 3700 RPM");
+        telemetry.addLine("Pinpoint pods physically SWAPPED on X/Y sockets");
+        telemetry.addLine("Software odometry swaps raw X and Y counts");
+        telemetry.addData("Physical offsets (mm)", "forward pod right %.0f / lateral pod back %.0f",
+                FORWARD_POD_RIGHT_M * 1000.0, STRAFE_POD_BEHIND_M * 1000.0);
+        telemetry.addData("Position Hold", ENABLE_POSITION_HOLD ? "ENABLED - LOW POWER" : "DISABLED");
         telemetry.update();
 
-
-        // --------------------------------------------------------
-        // START
-        // --------------------------------------------------------
-
         waitForStart();
-
         if (isStopRequested()) {
-
-            if (visionPortal != null) {
-                visionPortal.close();
-            }
-
+            if (visionPortal != null) visionPortal.close();
             return;
         }
-
         runtime.reset();
 
+        try {
+            while (opModeIsActive()) {
+                // Use Pinpoint only as an encoder/IMU sensor source.
+                // Its internally fused X/Y are wrong for swapped pod wiring.
+                pinpoint.update();
+                updateCorrectedOdometry();
+                updateDriveControl();
+                updateIntake();
+                updateShooter();
+                updateServo0();
+                updateServo10();
 
-        // ========================================================
-        // TELEOP LOOP
-        // ========================================================
-
-        while (opModeIsActive()) {
-
-
-            // ----------------------------------------------------
-            // UPDATE PINPOINT
-            // ----------------------------------------------------
-
-            pinpoint.update();
-
-            Pose2D currentPose =
-                    pinpoint.getPosition();
-
-
-            // ----------------------------------------------------
-            // DRIVE
-            // ----------------------------------------------------
-
-            updateDriveControl(
-                    currentPose
-            );
-
-
-            // ----------------------------------------------------
-            // MECHANISMS
-            // ----------------------------------------------------
-
-            updateIntake();
-            updateShooter();
-            updateServo0();
-            updateServo10();
-
-
-            // ----------------------------------------------------
-            // PINPOINT TELEMETRY
-            // ----------------------------------------------------
-
-            telemetry.addLine("");
-            telemetry.addLine("--- Odometry ---");
-
-            telemetry.addData(
-                    "X Forward",
-                    "%.3f m",
-                    currentPose.getX(
-                            DistanceUnit.METER
-                    )
-            );
-
-            telemetry.addData(
-                    "Y Left",
-                    "%.3f m",
-                    currentPose.getY(
-                            DistanceUnit.METER
-                    )
-            );
-
-            telemetry.addData(
-                    "Heading",
-                    "%.1f deg",
-                    currentPose.getHeading(
-                            AngleUnit.DEGREES
-                    )
-            );
-
-
-            telemetry.update();
-
-            sleep(20);
-        }
-
-
-        // ========================================================
-        // STOP
-        // ========================================================
-
-        stopAllMotors();
-
-        servo0.setPosition(
-                SERVO_REST_POSITION
-        );
-
-        servo10.setPosition(
-                LARGE_TRIGGER_REST_POSITION
-        );
-
-        if (visionPortal != null) {
-
-            visionPortal.close();
+                telemetry.addLine("--- SOFTWARE-CORRECTED ODOMETRY ---");
+                telemetry.addData("Pinpoint status", "%s", pinpoint.getDeviceStatus());
+                telemetry.addData("Localizer", "%s", odoMessage);
+                telemetry.addData("X Forward", "%.3f m", correctedX);
+                telemetry.addData("Y Left", "%.3f m", correctedY);
+                telemetry.addData("Heading CCW", "%.1f deg", Math.toDegrees(correctedHeadingRad));
+                telemetry.addData("Velocity", "X %.3f / Y %.3f m/s", correctedVelX, correctedVelY);
+                telemetry.addData("Raw X (lateral)", "%d", pinpoint.getEncoderX());
+                telemetry.addData("Raw Y (forward)", "%d", pinpoint.getEncoderY());
+                telemetry.update();
+                sleep(20);
+            }
+        } finally {
+            stopAllMotors();
+            servo0.setPosition(SERVO0_REST);
+            servo10.setPosition(SERVO10_REST);
+            if (visionPortal != null) visionPortal.close();
         }
     }
 
+    // ============================================================
+    // CUSTOM TWO-POD ODOMETRY (NO WIRING CHANGE NEEDED)
+    // ============================================================
+    private void updateCorrectedOdometry() {
+        correctedOdoReady = false;
+        if (pinpoint.getDeviceStatus() != GoBildaPinpointDriver.DeviceStatus.READY) {
+            correctedOdoInitialized = false;
+            odoMessage = "NOT READY - hold disabled";
+            return;
+        }
+
+        double now = runtime.seconds();
+        double heading = pinpoint.getPosition().getHeading(AngleUnit.RADIANS);
+        int encoderX = pinpoint.getEncoderX(); // actually physical lateral wheel
+        int encoderY = pinpoint.getEncoderY(); // actually physical forward wheel
+
+        if (!Double.isFinite(heading)) {
+            correctedOdoInitialized = false;
+            odoMessage = "BAD HEADING - hold disabled";
+            return;
+        }
+
+        if (!correctedOdoInitialized) {
+            previousPinpointX = encoderX;
+            previousPinpointY = encoderY;
+            previousHeadingRad = heading;
+            previousOdoTime = now;
+            correctedHeadingRad = heading;
+            correctedVelX = correctedVelY = correctedTurnDps = 0.0;
+            correctedOdoInitialized = true;
+            correctedOdoReady = true;
+            odoMessage = "READY (raw channels swapped in code)";
+            return;
+        }
+
+        double dt = now - previousOdoTime;
+        if (dt < 0.005) { // Wait for a meaningful time interval.
+            correctedOdoReady = true;
+            odoMessage = "READY";
+            return;
+        }
+
+        if (dt > ODO_MAX_FRAME_SECONDS) {
+            // Never accumulate a large, stale motion jump.
+            correctedOdoInitialized = false;
+            odoMessage = "STALE SAMPLE - hold stopped";
+            return;
+        }
+
+        double headingStep = normalizeRadians(heading - previousHeadingRad);
+        double wheelForward = RAW_FORWARD_SIGN
+                * (encoderY - previousPinpointY) / POD_TICKS_PER_METER;
+        double wheelLeft = RAW_LEFT_SIGN
+                * (encoderX - previousPinpointX) / POD_TICKS_PER_METER;
+
+        // Compensate wheel readings for robot rotation around its center.
+        // Forward pod is at y = -0.095 m (right of center).
+        // Lateral pod is at x = -0.156 m (behind center).
+        double centerForward = wheelForward - FORWARD_POD_RIGHT_M * headingStep;
+        double centerLeft = wheelLeft + STRAFE_POD_BEHIND_M * headingStep;
+
+        if (!Double.isFinite(centerForward) || !Double.isFinite(centerLeft) ||
+                Math.hypot(centerForward, centerLeft) > ODO_MAX_FRAME_TRAVEL_M ||
+                Math.abs(Math.toDegrees(headingStep)) > ODO_MAX_FRAME_TURN_DEG) {
+            correctedOdoInitialized = false;
+            odoMessage = "IMPLAUSIBLE SENSOR JUMP - hold stopped";
+            return;
+        }
+
+        // Midpoint heading reduces error during simultaneous turns/translations.
+        double mid = previousHeadingRad + 0.5 * headingStep;
+        double dx = centerForward * Math.cos(mid) - centerLeft * Math.sin(mid);
+        double dy = centerForward * Math.sin(mid) + centerLeft * Math.cos(mid);
+        correctedX += dx;
+        correctedY += dy;
+        correctedHeadingRad = heading;
+
+        double alpha = ODO_VELOCITY_ALPHA;
+        correctedVelX += alpha * (dx / dt - correctedVelX);
+        correctedVelY += alpha * (dy / dt - correctedVelY);
+        correctedTurnDps += alpha * (Math.toDegrees(headingStep) / dt - correctedTurnDps);
+
+        previousPinpointX = encoderX;
+        previousPinpointY = encoderY;
+        previousHeadingRad = heading;
+        previousOdoTime = now;
+        correctedOdoReady = true;
+        odoMessage = "READY - axes corrected";
+    }
 
     // ============================================================
-    // DRIVE CONTROL PRIORITY
+    // DRIVE PRIORITY: SQUARE > MANUAL > POSITION HOLD
     // ============================================================
-
-    private void updateDriveControl(
-            Pose2D currentPose
-    ) {
-
-        boolean squareHeld =
-                gamepad1.x;
-
-
-        boolean manualMovementRequested =
-                Math.abs(gamepad1.left_stick_x)
-                        > STICK_DEADZONE
-                        ||
-                        Math.abs(gamepad1.left_stick_y)
-                                > STICK_DEADZONE
-                        ||
-                        Math.abs(gamepad1.right_stick_x)
-                                > STICK_DEADZONE;
-
-
-        // --------------------------------------------------------
-        // PRIORITY 1 - APRILTAG ALIGNMENT
-        // --------------------------------------------------------
+    private void updateDriveControl() {
+        boolean squareHeld = gamepad1.x;
+        boolean sticksMoving =
+                Math.abs(gamepad1.left_stick_x) > STICK_DEADZONE ||
+                        Math.abs(gamepad1.left_stick_y) > STICK_DEADZONE ||
+                        Math.abs(gamepad1.right_stick_x) > STICK_DEADZONE;
 
         if (squareHeld) {
-
-            /*
-             * Square has now been used.
-             *
-             * For the remainder of this TeleOp:
-             * R2 becomes fixed 3700 RPM.
-             */
             aprilTagShotMode = true;
-
-
-            /*
-             * Prevent Pinpoint hold from fighting vision.
-             */
-            holdTargetValid = false;
-
-
+            resetPositionHold();
             runAprilTagAlignment();
-
             squareWasHeld = true;
-
             return;
         }
-
-
-        // --------------------------------------------------------
-        // SQUARE WAS JUST RELEASED
-        // --------------------------------------------------------
-
         if (squareWasHeld) {
-
-            /*
-             * Forget current camera lock.
-             *
-             * Next Square press obtains a fresh HIVE.
-             */
             resetAprilTagTracking();
-
-
-            /*
-             * The robot will capture a new Pinpoint hold
-             * location on the next neutral loop.
-             */
-            holdTargetValid = false;
+            resetPositionHold();
         }
-
-
         squareWasHeld = false;
 
-
-        // --------------------------------------------------------
-        // PRIORITY 2 - MANUAL CONTROL
-        // --------------------------------------------------------
-
-        if (manualMovementRequested) {
-
-            /*
-             * Driver intentionally moved.
-             *
-             * When sticks return to neutral, capture a new
-             * position for the hold system.
-             */
-            holdTargetValid = false;
-
+        if (sticksMoving) {
+            manualDriveSeen = true;
+            resetPositionHold(); // immediately give control to the driver
             runManualDrive();
-
-            return;
+        } else if (ENABLE_POSITION_HOLD &&
+                (!HOLD_REQUIRE_MANUAL_DRIVE_FIRST || manualDriveSeen)) {
+            runOdometryHold();
+        } else {
+            stopDrive();
+            telemetry.addData("Drive", "IDLE - use sticks once to arm hold");
         }
-
-
-        // --------------------------------------------------------
-        // PRIORITY 3 - PINPOINT HOLD
-        // --------------------------------------------------------
-
-        runOdometryHold(
-                currentPose
-        );
     }
-
-
-    // ============================================================
-    // MANUAL DRIVE
-    // ============================================================
 
     private void runManualDrive() {
+        double drive = -gamepad1.left_stick_y;
+        double right = gamepad1.left_stick_x * STRAFE_CORRECTION;
+        double turnRight = gamepad1.right_stick_x;
 
-        double y =
-                -gamepad1.left_stick_y;
-
-
-        double x =
-                gamepad1.left_stick_x
-                        * STRAFE_CORRECTION;
-
-
-        double rotation =
-                gamepad1.right_stick_x;
-
-
-        // --------------------------------------------------------
-        // LEFT STICK DEADZONE
-        // --------------------------------------------------------
-
-        double magnitude =
-                Math.hypot(
-                        x,
-                        y
-                );
-
-
-        if (magnitude > 0.0) {
-
-            double scale =
-                    applyDeadzone(
-                            magnitude,
-                            STICK_DEADZONE
-                    )
-                            / magnitude;
-
-
-            x *= scale;
-            y *= scale;
+        double mag = Math.hypot(right, drive);
+        if (mag > 0) {
+            double scale = applyDeadzone(mag, STICK_DEADZONE) / mag;
+            drive *= scale;
+            right *= scale;
         }
-
-
-        // --------------------------------------------------------
-        // ROTATION DEADZONE
-        // --------------------------------------------------------
-
-        rotation =
-                applyDeadzone(
-                        rotation,
-                        STICK_DEADZONE
-                );
-
-
-        // --------------------------------------------------------
-        // SPEED
-        // --------------------------------------------------------
-
-        double speed;
-        String mode;
-
-
-        if (gamepad1.left_bumper) {
-
-            speed = PRECISION_SPEED;
-            mode = "Precision";
-
-        } else {
-
-            speed = NORMAL_SPEED;
-            mode = "Normal";
-        }
-
-
-        // --------------------------------------------------------
-        // WORKING MECANUM MATH
-        // --------------------------------------------------------
-
-        double fl =
-                y + x + rotation;
-
-        double bl =
-                y - x + rotation;
-
-        double fr =
-                y - x - rotation;
-
-        double br =
-                y + x - rotation;
-
-
-        double max =
-                Math.max(
-                        1.0,
-                        Math.max(
-                                Math.max(
-                                        Math.abs(fl),
-                                        Math.abs(bl)
-                                ),
-                                Math.max(
-                                        Math.abs(fr),
-                                        Math.abs(br)
-                                )
-                        )
-                );
-
-
-        fl = (fl / max) * speed;
-        bl = (bl / max) * speed;
-        fr = (fr / max) * speed;
-        br = (br / max) * speed;
-
-
-        frontLeft.setPower(fl);
-        backLeft.setPower(bl);
-        frontRight.setPower(fr);
-        backRight.setPower(br);
-
-
-        telemetry.addLine("--- Drive ---");
-
-        telemetry.addData(
-                "Control",
-                "MANUAL"
-        );
-
-        telemetry.addData(
-                "Mode",
-                "%s %.2f",
-                mode,
-                speed
-        );
+        turnRight = applyDeadzone(turnRight, STICK_DEADZONE);
+        double speed = gamepad1.left_bumper ? PRECISION_SPEED : NORMAL_SPEED;
+        setMecanum(drive, right, turnRight, speed);
+        telemetry.addData("Drive", gamepad1.left_bumper ? "MANUAL PRECISION" : "MANUAL NORMAL");
     }
 
-
     // ============================================================
-    // PINPOINT POSITION HOLD
+    // POSITION HOLD - LOW POWER, DAMPED, WITH STOP CONDITIONS
     // ============================================================
+    private void runOdometryHold() {
+        if (!correctedOdoReady) {
+            stopDrive();
+            holdFaultLatched = true;
+            telemetry.addData("Hold", "SAFETY STOP: corrected odometry not ready");
+            return;
+        }
 
-    private void runOdometryHold(
-            Pose2D currentPose
-    ) {
+        double now = runtime.seconds();
+        double x = correctedX;
+        double y = correctedY;
+        double hdg = Math.toDegrees(correctedHeadingRad);
+        double vx = correctedVelX;
+        double vy = correctedVelY;
+        double vHeading = correctedTurnDps;
 
-        double currentX =
-                currentPose.getX(
-                        DistanceUnit.METER
-                );
+        if (!Double.isFinite(x) || !Double.isFinite(y) ||
+                !Double.isFinite(hdg) || !Double.isFinite(vx) ||
+                !Double.isFinite(vy) || !Double.isFinite(vHeading)) {
+            stopDrive();
+            holdFaultLatched = true;
+            telemetry.addData("Hold", "FAULT: Invalid sensor data");
+            return;
+        }
 
+        if (holdFaultLatched) {
+            stopDrive();
+            telemetry.addData("Hold", "STOPPED: move stick to reset");
+            return;
+        }
 
-        double currentY =
-                currentPose.getY(
-                        DistanceUnit.METER
-                );
-
-
-        double currentHeadingDeg =
-                currentPose.getHeading(
-                        AngleUnit.DEGREES
-                );
-
-
-        // --------------------------------------------------------
-        // CAPTURE HOLD POSITION
-        // --------------------------------------------------------
-
+        // Do not capture a hold target while the robot is still coasting.
         if (!holdTargetValid) {
-
-            holdX = currentX;
-            holdY = currentY;
-            holdHeadingDeg = currentHeadingDeg;
-
+            double speed = Math.hypot(vx, vy);
+            if (speed > HOLD_CAPTURE_MAX_SPEED_MPS ||
+                    Math.abs(vHeading) > HOLD_CAPTURE_MAX_TURN_DPS) {
+                settleStart = -1.0;
+                stopDrive();
+                telemetry.addData("Hold", "WAITING TO SETTLE");
+                return;
+            }
+            if (settleStart < 0.0) settleStart = now;
+            if (now - settleStart < HOLD_SETTLE_SECONDS) {
+                stopDrive();
+                telemetry.addData("Hold", "SETTLING");
+                return;
+            }
+            holdX = x;
+            holdY = y;
+            holdHeadingDeg = hdg;
             holdTargetValid = true;
-
+            correctionStart = -1.0;
             stopDrive();
-
-
-            telemetry.addLine("--- Drive ---");
-
-            telemetry.addData(
-                    "Control",
-                    "ODOMETRY HOLD - CAPTURED"
-            );
-
+            telemetry.addData("Hold", "TARGET CAPTURED");
             return;
         }
 
+        double errorX = holdX - x; // field frame, +X forward
+        double errorY = holdY - y; // field frame, +Y left
+        double headingError = normalizeDegrees(holdHeadingDeg - hdg);
+        double distanceError = Math.hypot(errorX, errorY);
 
-        // --------------------------------------------------------
-        // FIELD POSITION ERRORS
-        // --------------------------------------------------------
-
-        double errorX =
-                holdX - currentX;
-
-
-        double errorY =
-                holdY - currentY;
-
-
-        double headingErrorDeg =
-                normalizeDegrees(
-                        holdHeadingDeg
-                                - currentHeadingDeg
-                );
-
-
-        double totalPositionError =
-                Math.hypot(
-                        errorX,
-                        errorY
-                );
-
-
-        // --------------------------------------------------------
-        // SAFETY
-        // --------------------------------------------------------
-
-        if (totalPositionError
-                > ODOMETRY_MAX_RECOVERY_DISTANCE_M
-                ||
-                Math.abs(headingErrorDeg)
-                        > ODOMETRY_MAX_RECOVERY_HEADING_DEG) {
-
-
+        if (distanceError > HOLD_MAX_DISPLACEMENT_M ||
+                Math.abs(headingError) > HOLD_MAX_HEADING_ERROR_DEG) {
+            holdFaultLatched = true;
             stopDrive();
-
-
-            telemetry.addLine("--- Drive ---");
-
-            telemetry.addData(
-                    "Control",
-                    "ODOMETRY SAFETY STOP"
-            );
-
-            telemetry.addData(
-                    "Position Error",
-                    "%.3f m",
-                    totalPositionError
-            );
-
-            telemetry.addData(
-                    "Heading Error",
-                    "%.1f deg",
-                    headingErrorDeg
-            );
-
+            telemetry.addData("Hold", "SAFETY STOP: displacement too large");
             return;
         }
 
-
-        // --------------------------------------------------------
-        // FIELD ERROR -> ROBOT ERROR
-        // --------------------------------------------------------
-
-        double headingRad =
-                Math.toRadians(
-                        currentHeadingDeg
-                );
-
-
-        /*
-         * Pinpoint:
-         *
-         * +X = forward relative to starting orientation
-         * +Y = left relative to starting orientation
-         */
-        double forwardError =
-                errorX * Math.cos(headingRad)
-                        +
-                        errorY * Math.sin(headingRad);
-
-
-        double leftError =
-                -errorX * Math.sin(headingRad)
-                        +
-                        errorY * Math.cos(headingRad);
-
-
-        double rightError =
-                -leftError;
-
-
-        // --------------------------------------------------------
-        // DEADBANDS
-        // --------------------------------------------------------
-
-        if (Math.abs(forwardError)
-                < ODOMETRY_POSITION_TOLERANCE_M) {
-
-            forwardError = 0.0;
+        boolean positionGood = distanceError <= HOLD_POSITION_TOLERANCE_M;
+        boolean headingGood = Math.abs(headingError) <= HOLD_HEADING_TOLERANCE_DEG;
+        if (positionGood && headingGood) {
+            correctionStart = -1.0;
+            stopDrive();
+            telemetry.addData("Hold", "IN TOLERANCE");
+            return;
         }
 
-
-        if (Math.abs(rightError)
-                < ODOMETRY_POSITION_TOLERANCE_M) {
-
-            rightError = 0.0;
+        // Detect persistent failure or positive-feedback motion and stop.
+        if (correctionStart < 0.0) {
+            correctionStart = now;
+            correctionStartError = distanceError;
+        } else {
+            double correctionElapsed = now - correctionStart;
+            if (correctionElapsed > HOLD_MAX_CORRECTION_SECONDS ||
+                    (correctionElapsed > HOLD_GROWTH_CHECK_SECONDS &&
+                            distanceError > correctionStartError + HOLD_UNEXPECTED_GROWTH_M)) {
+                holdFaultLatched = true;
+                stopDrive();
+                telemetry.addData("Hold", "SAFETY STOP: correction not converging");
+                return;
+            }
         }
 
+        // Rotate the FIELD-frame translation error and velocity into ROBOT axes.
+        double rad = Math.toRadians(hdg);
+        double cos = Math.cos(rad);
+        double sin = Math.sin(rad);
+        double forwardError = errorX * cos + errorY * sin;
+        double rightError = errorX * sin - errorY * cos;
+        double forwardVelocity = vx * cos + vy * sin;
+        double rightVelocity = vx * sin - vy * cos;
 
-        if (Math.abs(headingErrorDeg)
-                < ODOMETRY_HEADING_TOLERANCE_DEG) {
+        // Damped proportional control. Signs must match the tested manual drive.
+        double drive = Range.clip(
+                HOLD_TRANSLATION_KP * forwardError - HOLD_TRANSLATION_KD * forwardVelocity,
+                -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
+        double strafeRight = Range.clip(
+                HOLD_TRANSLATION_KP * rightError - HOLD_TRANSLATION_KD * rightVelocity,
+                -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
+        // Pinpoint heading is CCW positive; drive mixer turnRight is CW positive.
+        double turnRight = Range.clip(
+                -HOLD_HEADING_KP * headingError + HOLD_HEADING_KD * vHeading,
+                -HOLD_MAX_TURN, HOLD_MAX_TURN);
 
-            headingErrorDeg = 0.0;
+        // Suppress unnecessary axis correction close to the target.
+        if (positionGood) {
+            drive = 0.0;
+            strafeRight = 0.0;
         }
+        if (headingGood) turnRight = 0.0;
 
-
-        // --------------------------------------------------------
-        // PROPORTIONAL CORRECTION
-        // --------------------------------------------------------
-
-        double drive =
-                Range.clip(
-                        forwardError
-                                * ODOMETRY_TRANSLATION_KP,
-                        -1.0,
-                        1.0
-                );
-
-
-        double strafeRight =
-                Range.clip(
-                        rightError
-                                * ODOMETRY_TRANSLATION_KP,
-                        -1.0,
-                        1.0
-                );
-
-
-        /*
-         * Pinpoint positive heading = CCW.
-         *
-         * Our drivetrain positive rotation = clockwise/right.
-         *
-         * Invert sign.
-         */
-        double turnRight =
-                Range.clip(
-                        -headingErrorDeg
-                                * ODOMETRY_HEADING_KP,
-                        -1.0,
-                        1.0
-                );
-
-
-        setAutomaticMecanum(
-                drive,
-                strafeRight,
-                turnRight,
-                ODOMETRY_MAX_POWER
-        );
-
-
-        telemetry.addLine("--- Drive ---");
-
-        telemetry.addData(
-                "Control",
-                "ODOMETRY HOLD"
-        );
-
-        telemetry.addData(
-                "Position Error",
-                "%.3f m",
-                totalPositionError
-        );
-
-        telemetry.addData(
-                "Heading Error",
-                "%.1f deg",
-                headingErrorDeg
-        );
-
-        telemetry.addData(
-                "Correction",
-                "F %.2f | R %.2f | Turn %.2f",
-                drive,
-                strafeRight,
-                turnRight
-        );
+        setHoldMecanum(drive, strafeRight, turnRight);
+        telemetry.addData("Hold", "CORRECTING (limited to 12%%)");
+        telemetry.addData("Hold distance error", "%.3f m", distanceError);
+        telemetry.addData("Hold heading error", "%.1f deg", headingError);
+        telemetry.addData("Hold commands", "F %.3f R %.3f T %.3f",
+                drive, strafeRight, turnRight);
     }
 
+    private void resetPositionHold() {
+        holdTargetValid = false;
+        holdFaultLatched = false;
+        settleStart = -1.0;
+        correctionStart = -1.0;
+        resetHoldSlew();
+    }
+
+    private void resetHoldSlew() {
+        lastHoldFL = lastHoldBL = lastHoldFR = lastHoldBR = 0.0;
+    }
+
+    private void setHoldMecanum(double drive, double right, double turnRight) {
+        // Existing working mecanum mixer. Normalize to absolute wheel cap.
+        double fl = drive + right + turnRight;
+        double bl = drive - right + turnRight;
+        double fr = drive - right - turnRight;
+        double br = drive + right - turnRight;
+        double max = Math.max(Math.max(Math.abs(fl), Math.abs(bl)),
+                Math.max(Math.abs(fr), Math.abs(br)));
+        if (max > HOLD_MAX_WHEEL_POWER) {
+            double factor = HOLD_MAX_WHEEL_POWER / max;
+            fl *= factor; bl *= factor; fr *= factor; br *= factor;
+        }
+        // Limit changes each loop, rather than snapping to the correction power.
+        lastHoldFL = slew(lastHoldFL, fl, HOLD_SLEW_PER_LOOP);
+        lastHoldBL = slew(lastHoldBL, bl, HOLD_SLEW_PER_LOOP);
+        lastHoldFR = slew(lastHoldFR, fr, HOLD_SLEW_PER_LOOP);
+        lastHoldBR = slew(lastHoldBR, br, HOLD_SLEW_PER_LOOP);
+        frontLeft.setPower(lastHoldFL);
+        backLeft.setPower(lastHoldBL);
+        frontRight.setPower(lastHoldFR);
+        backRight.setPower(lastHoldBR);
+    }
+
+    private static double slew(double previous, double desired, double maximumStep) {
+        return previous + Range.clip(desired - previous, -maximumStep, maximumStep);
+    }
 
     // ============================================================
-    // APRILTAG ALIGNMENT
+    // APRILTAG ALIGNMENT - PREVIOUS BEHAVIOR PRESERVED
     // ============================================================
-
     private void runAprilTagAlignment() {
-
-        double now =
-                runtime.seconds();
-
-
-        AprilTagClusterDetection detection =
-                findTargetCluster();
-
-
-        boolean freshDetection =
-                false;
-
-
-        // --------------------------------------------------------
-        // VALID DETECTION
-        // --------------------------------------------------------
+        double now = runtime.seconds();
+        AprilTagClusterDetection detection = findTargetCluster();
+        boolean freshDetection = false;
 
         if (detection != null) {
-
-            double newX =
-                    detection.ftcPose.x;
-
-
-            double newY =
-                    detection.ftcPose.y;
-
-
-            double newRange =
-                    detection.ftcPose.range;
-
-
-            double newBearing =
-                    detection.ftcPose.bearing;
-
-
-            double newYaw =
-                    detection.ftcPose.yaw;
-
-
-            String detectedName =
-                    detection.metadata.shortName;
-
-
-            // ----------------------------------------------------
-            // ACQUISITION
-            // ----------------------------------------------------
+            double newX = detection.ftcPose.x;
+            double newY = detection.ftcPose.y;
+            double newRange = detection.ftcPose.range;
+            double newBearing = detection.ftcPose.bearing;
+            double newYaw = detection.ftcPose.yaw;
+            String name = detection.metadata.shortName;
 
             if (!tagLocked) {
-
-                if (candidateClusterName == null
-                        ||
-                        !candidateClusterName.equals(
-                                detectedName
-                        )) {
-
-
-                    candidateClusterName =
-                            detectedName;
-
+                if (candidateClusterName == null || !candidateClusterName.equals(name)) {
+                    candidateClusterName = name;
                     tagConsecutiveFrames = 1;
-
                     tagFilterInitialized = false;
-
-
                 } else {
-
                     tagConsecutiveFrames++;
                 }
             }
 
-
-            // ----------------------------------------------------
-            // OUTLIER REJECTION
-            // ----------------------------------------------------
-
-            boolean plausible =
-                    true;
-
-
-            if (tagLocked
-                    &&
-                    tagFilterInitialized) {
-
-
-                if (Math.abs(
-                        newRange
-                                - filteredTagRange
-                ) > TAG_MAX_RANGE_JUMP_M) {
-
-                    plausible = false;
-                }
-
-
-                if (Math.abs(
-                        normalizeDegrees(
-                                newBearing
-                                        - filteredTagBearing
-                        )
-                ) > TAG_MAX_BEARING_JUMP_DEG) {
-
-                    plausible = false;
-                }
-
-
-                if (Math.abs(
-                        normalizeDegrees(
-                                newYaw
-                                        - filteredTagYaw
-                        )
-                ) > TAG_MAX_YAW_JUMP_DEG) {
-
+            boolean plausible = true;
+            if (tagLocked && tagFilterInitialized) {
+                if (Math.abs(newRange - tagRange) > TAG_MAX_RANGE_JUMP_M ||
+                        Math.abs(normalizeDegrees(newBearing - tagBearing)) > TAG_MAX_BEARING_JUMP_DEG ||
+                        Math.abs(normalizeDegrees(newYaw - tagYaw)) > TAG_MAX_YAW_JUMP_DEG) {
                     plausible = false;
                 }
             }
-
-
-            // ----------------------------------------------------
-            // ACCEPT / FILTER
-            // ----------------------------------------------------
-
             if (plausible) {
-
                 freshDetection = true;
-
                 lastTagSeenTime = now;
-
-
                 if (!tagFilterInitialized) {
-
-                    filteredTagX = newX;
-                    filteredTagY = newY;
-
-                    filteredTagRange = newRange;
-                    filteredTagBearing = newBearing;
-                    filteredTagYaw = newYaw;
-
+                    tagX = newX; tagY = newY; tagRange = newRange;
+                    tagBearing = newBearing; tagYaw = newYaw;
                     tagFilterInitialized = true;
-
-
                 } else {
-
-                    filteredTagX =
-                            blendLinear(
-                                    filteredTagX,
-                                    newX,
-                                    TAG_FILTER_ALPHA
-                            );
-
-
-                    filteredTagY =
-                            blendLinear(
-                                    filteredTagY,
-                                    newY,
-                                    TAG_FILTER_ALPHA
-                            );
-
-
-                    filteredTagRange =
-                            blendLinear(
-                                    filteredTagRange,
-                                    newRange,
-                                    TAG_FILTER_ALPHA
-                            );
-
-
-                    filteredTagBearing =
-                            blendAngleDegrees(
-                                    filteredTagBearing,
-                                    newBearing,
-                                    TAG_FILTER_ALPHA
-                            );
-
-
-                    filteredTagYaw =
-                            blendAngleDegrees(
-                                    filteredTagYaw,
-                                    newYaw,
-                                    TAG_FILTER_ALPHA
-                            );
+                    tagX = blend(tagX, newX, TAG_FILTER_ALPHA);
+                    tagY = blend(tagY, newY, TAG_FILTER_ALPHA);
+                    tagRange = blend(tagRange, newRange, TAG_FILTER_ALPHA);
+                    tagBearing = blendAngle(tagBearing, newBearing, TAG_FILTER_ALPHA);
+                    tagYaw = blendAngle(tagYaw, newYaw, TAG_FILTER_ALPHA);
                 }
-
-
-                // ------------------------------------------------
-                // LOCK AFTER MULTIPLE CONSISTENT FRAMES
-                // ------------------------------------------------
-
-                if (!tagLocked
-                        &&
-                        tagConsecutiveFrames
-                                >= TAG_FRAMES_TO_LOCK) {
-
-
+                if (!tagLocked && tagConsecutiveFrames >= TAG_FRAMES_TO_LOCK) {
                     tagLocked = true;
-
-                    lockedClusterName =
-                            detectedName;
+                    lockedClusterName = name;
                 }
             }
         }
 
-
-        // --------------------------------------------------------
-        // INTERRUPTED INITIAL ACQUISITION
-        // --------------------------------------------------------
-
-        if (!tagLocked
-                &&
-                !freshDetection
-                &&
-                now - lastTagSeenTime
-                        > TAG_INITIAL_FRAME_GAP_SEC) {
-
-
+        if (!tagLocked && !freshDetection &&
+                now - lastTagSeenTime > TAG_INITIAL_FRAME_GAP_SEC) {
             candidateClusterName = null;
-
             tagConsecutiveFrames = 0;
-
             tagFilterInitialized = false;
         }
-
-
-        double timeSinceSeen =
-                now - lastTagSeenTime;
-
-
-        // --------------------------------------------------------
-        // LONG LOSS - FULL RESET
-        // --------------------------------------------------------
-
-        if (tagLocked
-                &&
-                timeSinceSeen
-                        > TAG_FULL_REACQUIRE_SEC) {
-
-
+        double age = now - lastTagSeenTime;
+        if (tagLocked && age > TAG_FULL_REACQUIRE_SEC) {
             resetAprilTagTracking();
-
             stopDrive();
-
-
-            telemetry.addLine("--- AprilTag ---");
-
-            telemetry.addData(
-                    "Status",
-                    "TARGET LOST - REACQUIRING"
-            );
-
+            telemetry.addData("AprilTag", "LOST - REACQUIRING");
+            return;
+        }
+        if (!tagLocked || !tagFilterInitialized) {
+            stopDrive();
+            telemetry.addData("AprilTag", "ACQUIRING %d/%d",
+                    tagConsecutiveFrames, TAG_FRAMES_TO_LOCK);
+            return;
+        }
+        if (age > TAG_DROPOUT_GRACE_SEC) {
+            stopDrive();
+            telemetry.addData("AprilTag", "WAITING FOR TARGET");
             return;
         }
 
+        double rangeError = tagRange - TAG_TARGET_RANGE_M;
+        double bearingError = normalizeDegrees(tagBearing - TAG_TARGET_BEARING_DEG);
+        double yawError = normalizeDegrees(tagYaw - TAG_TARGET_YAW_DEG);
+        if (Math.abs(rangeError) < TAG_RANGE_TOLERANCE_M) rangeError = 0.0;
+        if (Math.abs(bearingError) < TAG_BEARING_TOLERANCE_DEG) bearingError = 0.0;
+        if (Math.abs(yawError) < TAG_YAW_TOLERANCE_DEG) yawError = 0.0;
 
-        // --------------------------------------------------------
-        // WAIT FOR LOCK
-        // --------------------------------------------------------
-
-        if (!tagLocked
-                ||
-                !tagFilterInitialized) {
-
-
-            stopDrive();
-
-
-            telemetry.addLine("--- AprilTag ---");
-
-            telemetry.addData(
-                    "Status",
-                    "ACQUIRING TARGET"
-            );
-
-
-            telemetry.addData(
-                    "Frames",
-                    "%d / %d",
-                    tagConsecutiveFrames,
-                    TAG_FRAMES_TO_LOCK
-            );
-
-            return;
-        }
-
-
-        // --------------------------------------------------------
-        // DETECTION LOST TOO LONG TO MOVE
-        // --------------------------------------------------------
-
-        if (timeSinceSeen
-                > TAG_DROPOUT_GRACE_SEC) {
-
-
-            stopDrive();
-
-
-            telemetry.addLine("--- AprilTag ---");
-
-            telemetry.addData(
-                    "Status",
-                    "WAITING FOR TARGET"
-            );
-
-
-            telemetry.addData(
-                    "Last Seen",
-                    "%.2f sec ago",
-                    timeSinceSeen
-            );
-
-            return;
-        }
-
-
-        // --------------------------------------------------------
-        // ERRORS
-        // --------------------------------------------------------
-
-        double rangeError =
-                filteredTagRange
-                        - TAG_TARGET_RANGE_M;
-
-
-        double bearingError =
-                normalizeDegrees(
-                        filteredTagBearing
-                                - TAG_TARGET_BEARING_DEG
-                );
-
-
-        double yawError =
-                normalizeDegrees(
-                        filteredTagYaw
-                                - TAG_TARGET_YAW_DEG
-                );
-
-
-        // --------------------------------------------------------
-        // TOLERANCES
-        // --------------------------------------------------------
-
-        if (Math.abs(rangeError)
-                < TAG_RANGE_TOLERANCE_M) {
-
-            rangeError = 0.0;
-        }
-
-
-        if (Math.abs(bearingError)
-                < TAG_BEARING_TOLERANCE_DEG) {
-
-            bearingError = 0.0;
-        }
-
-
-        if (Math.abs(yawError)
-                < TAG_YAW_TOLERANCE_DEG) {
-
-            yawError = 0.0;
-        }
-
-
-        // --------------------------------------------------------
-        // PROPORTIONAL CONTROL
-        // --------------------------------------------------------
-
-        double drive =
-                Range.clip(
-                        rangeError
-                                * TAG_RANGE_KP,
-                        -TAG_MAX_DRIVE,
-                        TAG_MAX_DRIVE
-                );
-
-
-        /*
-         * Positive FTC bearing = target left.
-         *
-         * Positive drivetrain turn = right.
-         */
-        double turnRight =
-                Range.clip(
-                        -bearingError
-                                * TAG_BEARING_KP,
-                        -TAG_MAX_TURN,
-                        TAG_MAX_TURN
-                );
-
-
-        /*
-         * Positive command here means strafe right.
-         */
-        double strafeRight =
-                Range.clip(
-                        yawError
-                                * TAG_YAW_KP,
-                        -TAG_MAX_STRAFE,
-                        TAG_MAX_STRAFE
-                );
-
-
-        // --------------------------------------------------------
-        // SHORT CAMERA DROPOUT
-        // --------------------------------------------------------
-
+        double drive = Range.clip(rangeError * TAG_RANGE_KP, -TAG_MAX_DRIVE, TAG_MAX_DRIVE);
+        double turnRight = Range.clip(-bearingError * TAG_BEARING_KP,
+                -TAG_MAX_TURN, TAG_MAX_TURN);
+        double strafeRight = Range.clip(yawError * TAG_YAW_KP,
+                -TAG_MAX_STRAFE, TAG_MAX_STRAFE);
         if (!freshDetection) {
-
-            /*
-             * Only creep using the cached position.
-             */
             drive *= 0.35;
-            strafeRight *= 0.35;
             turnRight *= 0.35;
+            strafeRight *= 0.35;
         }
-
-
-        // --------------------------------------------------------
-        // DRIVE
-        // --------------------------------------------------------
-
-        setAutomaticMecanum(
-                drive,
-                strafeRight,
-                turnRight,
-                TAG_MAX_WHEEL_POWER
-        );
-
-
-        // --------------------------------------------------------
-        // TELEMETRY
-        // --------------------------------------------------------
-
-        telemetry.addLine("--- AprilTag ---");
-
-        telemetry.addData(
-                "Status",
-                freshDetection
-                        ? "TRACKING"
-                        : "SHORT DROPOUT"
-        );
-
-
-        telemetry.addData(
-                "HIVE",
-                lockedClusterName
-        );
-
-
-        telemetry.addData(
-                "X Right",
-                "%.3f / %.3f m",
-                filteredTagX,
-                TAG_TARGET_X_M
-        );
-
-
-        telemetry.addData(
-                "Y Forward",
-                "%.3f / %.3f m",
-                filteredTagY,
-                TAG_TARGET_Y_M
-        );
-
-
-        telemetry.addData(
-                "Range",
-                "%.3f / %.3f m",
-                filteredTagRange,
-                TAG_TARGET_RANGE_M
-        );
-
-
-        telemetry.addData(
-                "Bearing",
-                "%.2f / %.2f deg",
-                filteredTagBearing,
-                TAG_TARGET_BEARING_DEG
-        );
-
-
-        telemetry.addData(
-                "Yaw",
-                "%.2f / %.2f deg",
-                filteredTagYaw,
-                TAG_TARGET_YAW_DEG
-        );
-
-
-        telemetry.addData(
-                "Auto Power",
-                "F %.2f | R %.2f | Turn %.2f",
-                drive,
-                strafeRight,
-                turnRight
-        );
-
-
-        // --------------------------------------------------------
-        // POSITION REACHED
-        // --------------------------------------------------------
-
-        if (rangeError == 0.0
-                &&
-                bearingError == 0.0
-                &&
-                yawError == 0.0) {
-
-
-            telemetry.addLine(
-                    ">>> SHOOTING POSITION REACHED <<<"
-            );
-
-
-            telemetry.addData(
-                    "Shot RPM",
-                    "%.0f",
-                    APRILTAG_SHOOTER_RPM
-            );
-        }
+        setMecanum(drive, strafeRight, turnRight, TAG_MAX_WHEEL_POWER);
+        telemetry.addData("AprilTag", "TRACKING %s", lockedClusterName);
+        telemetry.addData("Tag X/Y", "%.3f / %.3f m", tagX, tagY);
+        telemetry.addData("Tag Range", "%.3f (target %.3f)", tagRange, TAG_TARGET_RANGE_M);
+        telemetry.addData("Tag Bearing", "%.2f (target %.2f)", tagBearing, TAG_TARGET_BEARING_DEG);
+        telemetry.addData("Tag Yaw", "%.2f (target %.2f)", tagYaw, TAG_TARGET_YAW_DEG);
     }
 
-
-    // ============================================================
-    // FIND CLOSEST VALID HIVE
-    // ============================================================
-
     private AprilTagClusterDetection findTargetCluster() {
-
-        List<AprilTagDetection> detections =
-                aprilTag.getDetections();
-
-
-        AprilTagClusterDetection best =
-                null;
-
-
-        double bestRange =
-                Double.MAX_VALUE;
-
-
-        for (AprilTagDetection detection : detections) {
-
-
-            /*
-             * We want BIOBUZZ HIVE clusters, not arbitrary
-             * individual tags.
-             */
-            if (!(detection
-                    instanceof AprilTagClusterDetection)) {
-
-                continue;
-            }
-
-
-            AprilTagClusterDetection cluster =
-                    (AprilTagClusterDetection) detection;
-
-
-            if (cluster.metadata == null
-                    ||
-                    cluster.ftcPose == null) {
-
-                continue;
-            }
-
-
-            double range =
-                    cluster.ftcPose.range;
-
-
-            // ----------------------------------------------------
-            // RANGE SANITY CHECK
-            // ----------------------------------------------------
-
-            if (Double.isNaN(range)
-                    ||
-                    Double.isInfinite(range)
-                    ||
-                    range < TAG_MIN_RANGE_M
-                    ||
-                    range > TAG_MAX_RANGE_M) {
-
-                continue;
-            }
-
-
-            /*
-             * Reject an upside-down / absurdly oriented cluster.
-             */
-            if (Math.abs(
-                    cluster.ftcPose.roll
-            ) >= 90.0) {
-
-                continue;
-            }
-
-
-            String name =
-                    cluster.metadata.shortName;
-
-
-            /*
-             * Once locked:
-             * only follow the SAME HIVE.
-             */
-            if (tagLocked
-                    &&
-                    lockedClusterName != null
-                    &&
-                    !lockedClusterName.equals(
-                            name
-                    )) {
-
-                continue;
-            }
-
-
-            /*
-             * Before lock:
-             * choose closest valid cluster.
-             */
+        List<AprilTagDetection> detections = aprilTag.getDetections();
+        AprilTagClusterDetection best = null;
+        double bestRange = Double.MAX_VALUE;
+        for (AprilTagDetection d : detections) {
+            if (!(d instanceof AprilTagClusterDetection)) continue;
+            AprilTagClusterDetection c = (AprilTagClusterDetection) d;
+            if (c.metadata == null || c.ftcPose == null) continue;
+            double range = c.ftcPose.range;
+            if (!Double.isFinite(range) || range < TAG_MIN_RANGE_M ||
+                    range > TAG_MAX_RANGE_M || Math.abs(c.ftcPose.roll) >= 90.0) continue;
+            if (tagLocked && lockedClusterName != null &&
+                    !lockedClusterName.equals(c.metadata.shortName)) continue;
             if (range < bestRange) {
-
                 bestRange = range;
-
-                best = cluster;
+                best = c;
             }
         }
-
-
         return best;
     }
 
-
-    // ============================================================
-    // RESET APRILTAG TRACKING
-    // ============================================================
-
     private void resetAprilTagTracking() {
-
         tagLocked = false;
-
         tagFilterInitialized = false;
-
         tagConsecutiveFrames = 0;
-
-
         candidateClusterName = null;
-
         lockedClusterName = null;
-
-
-        lastTagSeenTime =
-                -100.0;
+        lastTagSeenTime = -100.0;
     }
 
-
     // ============================================================
-    // INTAKE
+    // MECHANISMS
     // ============================================================
-
     private void updateIntake() {
-
-        boolean intakeHeld =
-                gamepad1.left_trigger
-                        > TRIGGER_DEADZONE;
-
-
-        double power =
-                intakeHeld
-                        ? INTAKE_SPEED
-                        : 0.0;
-
-
-        intake.setPower(
-                power
-        );
-
-
-        telemetry.addLine("");
-        telemetry.addLine("--- Intake ---");
-
-
-        telemetry.addData(
-                "L2",
-                "%.2f",
-                gamepad1.left_trigger
-        );
-
-
-        telemetry.addData(
-                "Power",
-                "%.2f",
-                power
-        );
+        double power = gamepad1.left_trigger > TRIGGER_DEADZONE ? 1.0 : 0.0;
+        intake.setPower(power);
+        telemetry.addData("Intake", "%.0f%%", power * 100.0);
     }
-
-
-    // ============================================================
-    // SHOOTER
-    // ============================================================
 
     private void updateShooter() {
-
-        double rawTrigger =
-                gamepad1.right_trigger;
-
-
-        double targetRPM;
-
-
-        // --------------------------------------------------------
-        // APRILTAG SHOT MODE
-        // --------------------------------------------------------
-
+        double trigger = gamepad1.right_trigger;
+        double rpm;
         if (aprilTagShotMode) {
-
-            /*
-             * AFTER Square has been used:
-             *
-             * Any meaningful R2 press = exactly 3700 RPM.
-             */
-            if (rawTrigger
-                    > TRIGGER_DEADZONE) {
-
-
-                targetRPM =
-                        APRILTAG_SHOOTER_RPM;
-
-
-            } else {
-
-                targetRPM = 0.0;
-            }
-
-
+            rpm = trigger > TRIGGER_DEADZONE ? APRILTAG_SHOOTER_RPM : 0.0;
         } else {
-
-
-            // ----------------------------------------------------
-            // NORMAL ANALOG R2 MODE
-            // ----------------------------------------------------
-
-            double trigger =
-                    rawTrigger;
-
-
-            if (trigger
-                    < TRIGGER_DEADZONE) {
-
-
-                trigger = 0.0;
-
-
-            } else {
-
-
-                trigger =
-                        (trigger
-                                - TRIGGER_DEADZONE)
-                                /
-                                (1.0
-                                        - TRIGGER_DEADZONE);
-            }
-
-
-            targetRPM =
-                    trigger
-                            * SHOOTER_MAX_RPM;
+            double adjusted = trigger < TRIGGER_DEADZONE ? 0.0 :
+                    (trigger - TRIGGER_DEADZONE) / (1.0 - TRIGGER_DEADZONE);
+            rpm = adjusted * SHOOTER_MAX_RPM;
         }
-
-
-        // --------------------------------------------------------
-        // RPM -> TICKS / SECOND
-        // --------------------------------------------------------
-
-        double targetTicksPerSecond =
-                (targetRPM / 60.0)
-                        * SHOOTER_TICKS_PER_REV;
-
-
-        shooter.setVelocity(
-                targetTicksPerSecond
-        );
-
-
-        // --------------------------------------------------------
-        // ACTUAL RPM
-        // --------------------------------------------------------
-
-        double actualTicksPerSecond =
-                shooter.getVelocity();
-
-
-        double actualRPM =
-                Math.abs(
-                        actualTicksPerSecond
-                                /
-                                SHOOTER_TICKS_PER_REV
-                                *
-                                60.0
-                );
-
-
-        // --------------------------------------------------------
-        // TELEMETRY
-        // --------------------------------------------------------
-
-        telemetry.addLine("");
-        telemetry.addLine("--- Shooter ---");
-
-
-        telemetry.addData(
-                "Mode",
-                aprilTagShotMode
-                        ? "APRILTAG FIXED RPM"
-                        : "NORMAL ANALOG"
-        );
-
-
-        telemetry.addData(
-                "R2",
-                "%.2f",
-                rawTrigger
-        );
-
-
-        telemetry.addData(
-                "Target RPM",
-                "%.0f",
-                targetRPM
-        );
-
-
-        telemetry.addData(
-                "Actual RPM",
-                "%.0f",
-                actualRPM
-        );
-
-
-        telemetry.addData(
-                "RPM Error",
-                "%.0f",
-                targetRPM
-                        - actualRPM
-        );
+        shooter.setVelocity((rpm / 60.0) * SHOOTER_TICKS_PER_REV);
+        double actual = Math.abs(shooter.getVelocity()) * 60.0 / SHOOTER_TICKS_PER_REV;
+        telemetry.addData("Shooter mode", aprilTagShotMode ? "3700-RPM SHOT MODE" : "ANALOG R2");
+        telemetry.addData("Shooter RPM", "target %.0f / actual %.0f", rpm, actual);
     }
-
-
-    // ============================================================
-    // SERVO0 - TRIANGLE
-    // ============================================================
 
     private void updateServo0() {
-
-        boolean actuated =
-                gamepad1.y;
-
-
-        double position =
-                actuated
-                        ? SERVO_ACTUATED_POSITION
-                        : SERVO_REST_POSITION;
-
-
-        servo0.setPosition(
-                position
-        );
-
-
-        telemetry.addLine("");
-        telemetry.addLine("--- Servo0 ---");
-
-
-        telemetry.addData(
-                "Triangle",
-                actuated
-                        ? "ACTUATED"
-                        : "REST"
-        );
+        servo0.setPosition(gamepad1.y ? SERVO0_PRESSED : SERVO0_REST);
+        telemetry.addData("Servo0 (Triangle)", gamepad1.y ? "ACTUATED" : "REST");
     }
-
-
-    // ============================================================
-    // SERVO10 - CIRCLE
-    // ============================================================
 
     private void updateServo10() {
-
-        /*
-         * PS5 Circle = gamepad1.b
-         */
-        boolean actuated =
-                gamepad1.b;
-
-
-        double position =
-                actuated
-                        ? LARGE_TRIGGER_ACTUATED_POSITION
-                        : LARGE_TRIGGER_REST_POSITION;
-
-
-        servo10.setPosition(
-                position
-        );
-
-
-        telemetry.addLine("");
-        telemetry.addLine("--- Servo10 ---");
-
-
-        telemetry.addData(
-                "Circle",
-                actuated
-                        ? "TRIGGER ACTUATED"
-                        : "REST"
-        );
-
-
-        telemetry.addData(
-                "Position",
-                "%.3f",
-                position
-        );
+        servo10.setPosition(gamepad1.b ? SERVO10_PRESSED : SERVO10_REST);
+        telemetry.addData("Servo10 (Circle)", gamepad1.b ? "ACTUATED" : "REST");
     }
 
-
     // ============================================================
-    // DRIVE MOTOR INITIALIZATION
+    // INITIALIZATION AND MECANUM UTILITIES
     // ============================================================
-
-    private DcMotor initDriveMotor(
-            String name,
-            DcMotorSimple.Direction direction
-    ) {
-
-        DcMotor motor =
-                hardwareMap.get(
-                        DcMotor.class,
-                        name
-                );
-
-
-        motor.setDirection(
-                direction
-        );
-
-
-        motor.setMode(
-                DcMotor.RunMode.STOP_AND_RESET_ENCODER
-        );
-
-
-        motor.setMode(
-                DcMotor.RunMode.RUN_USING_ENCODER
-        );
-
-
-        motor.setZeroPowerBehavior(
-                DcMotor.ZeroPowerBehavior.BRAKE
-        );
-
-
-        return motor;
+    private DcMotor initDriveMotor(String name, DcMotorSimple.Direction direction) {
+        DcMotor m = hardwareMap.get(DcMotor.class, name);
+        m.setDirection(direction);
+        m.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+        m.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        return m;
     }
-
-
-    // ============================================================
-    // PINPOINT CONFIGURATION
-    // ============================================================
 
     private void configurePinpoint() {
-
-
-        /*
-         * YOUR MEASURED OFFSETS:
-         *
-         * X pod = +90 mm
-         * Y pod = -156 mm
-         */
-        pinpoint.setOffsets(
-                PINPOINT_X_POD_OFFSET_MM,
-                PINPOINT_Y_POD_OFFSET_MM,
-                DistanceUnit.MM
-        );
-
-
-        /*
-         * goBILDA 4-Bar odometry pods.
-         */
+        // IMPORTANT: the two physical pods are plugged into opposite Pinpoint
+        // encoder ports. The Pinpoint's own fused X/Y position cannot apply
+        // the correct kinematics in this situation. We therefore read raw
+        // encoder ticks and IMU heading, and handle the REAL pod offsets in
+        // updateCorrectedOdometry(). Set firmware offsets to zero because we
+        // deliberately never use its internally fused X/Y position.
+        pinpoint.setOffsets(0.0, 0.0, DistanceUnit.MM);
         pinpoint.setEncoderResolution(
-                GoBildaPinpointDriver
-                        .GoBildaOdometryPods
-                        .goBILDA_4_BAR_POD
-        );
-
-
-        /*
-         * INITIAL DIRECTION ASSUMPTION.
-         *
-         * VERIFY:
-         *
-         * Push robot forward:
-         * X should INCREASE.
-         *
-         * Push robot left:
-         * Y should INCREASE.
-         *
-         * If either is backwards, reverse that encoder here.
-         */
+                GoBildaPinpointDriver.GoBildaOdometryPods.goBILDA_4_BAR_POD);
+        // Raw getEncoderX()/getEncoderY() counts are NOT altered by these
+        // firmware encoder-direction flags; we handle signs ourselves.
         pinpoint.setEncoderDirections(
-
-                GoBildaPinpointDriver
-                        .EncoderDirection
-                        .FORWARD,
-
-                GoBildaPinpointDriver
-                        .EncoderDirection
-                        .FORWARD
-        );
-
-
-        /*
-         * Robot MUST remain stationary while this runs.
-         */
+                GoBildaPinpointDriver.EncoderDirection.FORWARD,
+                GoBildaPinpointDriver.EncoderDirection.FORWARD);
+        // Keep robot still while IMU resets.
         pinpoint.resetPosAndIMU();
-
-
         sleep(300);
     }
 
-
-    // ============================================================
-    // APRILTAG INITIALIZATION
-    // ============================================================
-
     private void initAprilTag() {
-
-        aprilTag =
-                new AprilTagProcessor.Builder()
-
-                        .setOutputUnits(
-                                DistanceUnit.METER,
-                                AngleUnit.DEGREES
-                        )
-
-                        .build();
-
-
-        /*
-         * Good initial balance between range and processing speed.
-         */
-        aprilTag.setDecimation(
-                2
-        );
-
-
-        visionPortal =
-                new VisionPortal.Builder()
-
-                        .setCamera(
-                                hardwareMap.get(
-                                        WebcamName.class,
-                                        CAMERA_NAME
-                                )
-                        )
-
-                        .setCameraResolution(
-                                new Size(
-                                        640,
-                                        480
-                                )
-                        )
-
-                        .addProcessor(
-                                aprilTag
-                        )
-
-                        .build();
+        aprilTag = new AprilTagProcessor.Builder()
+                .setOutputUnits(DistanceUnit.METER, AngleUnit.DEGREES)
+                .build();
+        aprilTag.setDecimation(2);
+        visionPortal = new VisionPortal.Builder()
+                .setCamera(hardwareMap.get(WebcamName.class, CAMERA_NAME))
+                .setCameraResolution(new Size(640, 480))
+                .addProcessor(aprilTag)
+                .build();
     }
 
-
-    // ============================================================
-    // AUTOMATIC MECANUM
-    // ============================================================
-
-    /*
-     * drive:
-     * positive = forward
-     *
-     * strafeRight:
-     * positive = right
-     *
-     * turnRight:
-     * positive = clockwise / right
-     */
-    private void setAutomaticMecanum(
-            double drive,
-            double strafeRight,
-            double turnRight,
-            double maxWheelPower
-    ) {
-
-        double fl =
-                drive
-                        + strafeRight
-                        + turnRight;
-
-
-        double bl =
-                drive
-                        - strafeRight
-                        + turnRight;
-
-
-        double fr =
-                drive
-                        - strafeRight
-                        - turnRight;
-
-
-        double br =
-                drive
-                        + strafeRight
-                        - turnRight;
-
-
-        double max =
-                Math.max(
-                        Math.max(
-                                Math.abs(fl),
-                                Math.abs(bl)
-                        ),
-                        Math.max(
-                                Math.abs(fr),
-                                Math.abs(br)
-                        )
-                );
-
-
-        /*
-         * Preserve the ratios between wheels but never exceed
-         * the requested absolute power limit.
-         */
-        if (max > maxWheelPower) {
-
-            double scale =
-                    maxWheelPower
-                            / max;
-
-
-            fl *= scale;
-            bl *= scale;
-            fr *= scale;
-            br *= scale;
+    /** Inputs are robot-forward, robot-right, clockwise-right. */
+    private void setMecanum(double drive, double right, double turnRight, double maximum) {
+        double fl = drive + right + turnRight;
+        double bl = drive - right + turnRight;
+        double fr = drive - right - turnRight;
+        double br = drive + right - turnRight;
+        double max = Math.max(Math.max(Math.abs(fl), Math.abs(bl)),
+                Math.max(Math.abs(fr), Math.abs(br)));
+        if (max > maximum) {
+            double scale = maximum / max;
+            fl *= scale; bl *= scale; fr *= scale; br *= scale;
         }
-
-
         frontLeft.setPower(fl);
         backLeft.setPower(bl);
         frontRight.setPower(fr);
         backRight.setPower(br);
     }
 
-
-    // ============================================================
-    // STOP DRIVE
-    // ============================================================
-
     private void stopDrive() {
-
         frontLeft.setPower(0.0);
         backLeft.setPower(0.0);
-
         frontRight.setPower(0.0);
         backRight.setPower(0.0);
+        resetHoldSlew();
     }
-
-
-    // ============================================================
-    // STOP EVERYTHING
-    // ============================================================
 
     private void stopAllMotors() {
-
         stopDrive();
-
-
-        intake.setPower(
-                0.0
-        );
-
-
-        shooter.setVelocity(
-                0.0
-        );
-
-
-        shooter.setPower(
-                0.0
-        );
+        intake.setPower(0.0);
+        shooter.setVelocity(0.0);
+        shooter.setPower(0.0);
     }
 
-
-    // ============================================================
-    // MATH HELPERS
-    // ============================================================
-
-    private static double applyDeadzone(
-            double value,
-            double deadzone
-    ) {
-
-        if (Math.abs(value)
-                < deadzone) {
-
-            return 0.0;
-        }
-
-
-        return Math.signum(value)
-                *
-                (Math.abs(value)
-                        - deadzone)
-                /
-                (1.0
-                        - deadzone);
+    private static double applyDeadzone(double value, double deadzone) {
+        if (Math.abs(value) < deadzone) return 0.0;
+        return Math.signum(value) * (Math.abs(value) - deadzone) / (1.0 - deadzone);
     }
 
-
-    private static double normalizeDegrees(
-            double degrees
-    ) {
-
-        while (degrees > 180.0) {
-
-            degrees -= 360.0;
-        }
-
-
-        while (degrees < -180.0) {
-
-            degrees += 360.0;
-        }
-
-
+    private static double normalizeDegrees(double degrees) {
+        while (degrees > 180.0) degrees -= 360.0;
+        while (degrees < -180.0) degrees += 360.0;
         return degrees;
     }
 
-
-    private static double blendLinear(
-            double oldValue,
-            double newValue,
-            double alpha
-    ) {
-
-        return oldValue
-                +
-                alpha
-                        *
-                        (newValue
-                                - oldValue);
+    private static double normalizeRadians(double radians) {
+        while (radians > Math.PI) radians -= 2.0 * Math.PI;
+        while (radians < -Math.PI) radians += 2.0 * Math.PI;
+        return radians;
     }
 
+    private static double blend(double oldValue, double newValue, double alpha) {
+        return oldValue + alpha * (newValue - oldValue);
+    }
 
-    private static double blendAngleDegrees(
-            double oldAngle,
-            double newAngle,
-            double alpha
-    ) {
-
-        double difference =
-                normalizeDegrees(
-                        newAngle
-                                - oldAngle
-                );
-
-
-        return normalizeDegrees(
-                oldAngle
-                        +
-                        alpha
-                                * difference
-        );
+    private static double blendAngle(double oldDeg, double newDeg, double alpha) {
+        return normalizeDegrees(oldDeg + alpha * normalizeDegrees(newDeg - oldDeg));
     }
 }
