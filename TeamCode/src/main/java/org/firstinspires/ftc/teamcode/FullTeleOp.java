@@ -27,8 +27,9 @@ import java.util.List;
  * FullTeleOp - FTC SDK 12
  *
  * Manual: left stick = forward/strafe, right stick X = turn; LB = 50% precision.
- * L2 = intake; R2 = analog shooter until Square has been used, then 3700-RPM on/off.
+ * L2 = intake; hold R2 = 3750 RPM shooter (R1 boosts target to 4200 RPM).
  * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
+ * D-pad Up = servo1 (~10-degree test movement while held).
  * Hold Square = AprilTag HIVE alignment (releasing restores manual/hold).
  * At neutral sticks, Pinpoint position hold engages after the robot settles.
  *
@@ -36,7 +37,8 @@ import java.util.List;
  * Pinpoint Y input, and the lateral pod is connected to Pinpoint X.
  * This OpMode reconstructs odometry from raw encoder ticks and IMU heading,
  * swaps those two channels in software, and compensates for pod locations.
- * Position hold is enabled, but uses conservative power and fault limits.
+ * Position hold is enabled, capped at 40% power, with velocity damping,
+ * soft re-anchoring after large pushes, and a separate runaway stop.
  */
 @TeleOp(name = "Full TeleOp", group = "One")
 public class FullTeleOp extends LinearOpMode {
@@ -51,6 +53,7 @@ public class FullTeleOp extends LinearOpMode {
     private static final String INTAKE_NAME = "motor10";
     private static final String SHOOTER_NAME = "motor11";
     private static final String SERVO0_NAME = "servo0";
+    private static final String SERVO1_NAME = "servo1";
     private static final String SERVO10_NAME = "servo10";
     private static final String ODOMETRY_NAME = "odometry";
     private static final String CAMERA_NAME = "Webcam 1";
@@ -63,11 +66,17 @@ public class FullTeleOp extends LinearOpMode {
     private static final double STRAFE_CORRECTION = 1.10;
     private static final double STICK_DEADZONE = 0.05;
     private static final double TRIGGER_DEADZONE = 0.05;
-    private static final double SHOOTER_MAX_RPM = 6000.0;
     private static final double SHOOTER_TICKS_PER_REV = 28.0;
-    private static final double APRILTAG_SHOOTER_RPM = 3700.0;
+    // Default shooter preset is active immediately; R2 must still be held to spin.
+    private static final double SHOOTER_DEFAULT_RPM = 3750.0;
+    private static final double SHOOTER_R1_RPM = 4200.0;
     private static final double SERVO0_REST = 0.0;
     private static final double SERVO0_PRESSED = 50.0 / 180.0;
+
+    // SERVO1 TEST SETTINGS - tune direction and travel after the first check.
+    // 10/180 is an approximate 10-degree movement for a 180-degree servo.
+    private static final double SERVO1_REST = 0.0;
+    private static final double SERVO1_PRESSED = SERVO1_REST + 170.0 / 180.0;
     private static final double SERVO10_REST = 0.0;
     private static final double SERVO10_PRESSED = 90.0 / 180.0;
 
@@ -113,30 +122,44 @@ public class FullTeleOp extends LinearOpMode {
     private static final double ODO_VELOCITY_ALPHA = 0.22;
 
     // ============================================================
-    // STABLE POSITION HOLD - ADJUST THESE FOR FUTURE TUNING
+    // POSITION HOLD - TUNING (SOFT RECOVERY + GENTLE POWER RAMP)
     // ============================================================
-    // These are intentionally LOW for initial testing. Not 80% power.
-    private static final double HOLD_TRANSLATION_KP = 0.65;  // power per meter
-    private static final double HOLD_TRANSLATION_KD = 0.20;  // power per (meter/second)
-    private static final double HOLD_HEADING_KP = 0.006;     // power per degree
-    private static final double HOLD_HEADING_KD = 0.003;     // power per (degree/second)
-    private static final double HOLD_MAX_TRANSLATION = 0.09;
-    private static final double HOLD_MAX_TURN = 0.06;
-    private static final double HOLD_MAX_WHEEL_POWER = 0.12;
-    private static final double HOLD_SLEW_PER_LOOP = 0.009;
+    // 40% is a HARD LIMIT on the commanded wheel power, not a minimum.
+    // At small errors the proportional/derivative controller uses less.
+    private static final double HOLD_TRANSLATION_KP = 2.2;   // power/meter
+    private static final double HOLD_TRANSLATION_KD = 0.42;  // power/(meter/sec)
+    private static final double HOLD_HEADING_KP = 0.015;     // power/degree
+    private static final double HOLD_HEADING_KD = 0.003;     // power/(degree/sec)
+    private static final double HOLD_MAX_TRANSLATION = 0.34;
+    private static final double HOLD_MAX_TURN = 0.20;
+    private static final double HOLD_MAX_WHEEL_POWER = 0.40;
+    // Maximum increase/decrease in wheel command each ~20 ms control loop.
+    private static final double HOLD_SLEW_PER_LOOP = 0.014;
 
+    // Small changes are treated as noise. A small velocity must also be reached
+    // before hold reports that the robot is fully settled.
     private static final double HOLD_POSITION_TOLERANCE_M = 0.025;
     private static final double HOLD_HEADING_TOLERANCE_DEG = 2.5;
-    private static final double HOLD_SETTLE_SECONDS = 0.35;
+    private static final double HOLD_STOP_SPEED_MPS = 0.035;
+    private static final double HOLD_STOP_TURN_DPS = 4.0;
+    private static final double HOLD_SETTLE_SECONDS = 0.40;
     private static final double HOLD_CAPTURE_MAX_SPEED_MPS = 0.045;
     private static final double HOLD_CAPTURE_MAX_TURN_DPS = 5.0;
 
-    // Fail closed rather than repeatedly chasing a bad reading.
-    private static final double HOLD_MAX_DISPLACEMENT_M = 0.15;
-    private static final double HOLD_MAX_HEADING_ERROR_DEG = 15.0;
-    private static final double HOLD_MAX_CORRECTION_SECONDS = 2.5;
-    private static final double HOLD_GROWTH_CHECK_SECONDS = 0.40;
-    private static final double HOLD_UNEXPECTED_GROWTH_M = 0.030;
+    // Large manual pushes are NOT treated as permanent faults. Rather than
+    // chasing the old position across the field, stop and re-anchor after
+    // the robot becomes stationary. (The new goal is the stopped position.)
+    private static final double HOLD_MAX_RECOVERY_DISTANCE_M = 0.35;
+    private static final double HOLD_MAX_RECOVERY_HEADING_DEG = 35.0;
+
+    // A sudden unexplained growth in error causes a SOFT pause and re-anchor.
+    // Only repeated divergence events cause a protective lockout, reset by
+    // touching either drive stick. This avoids lockouts from ordinary pushes.
+    private static final double HOLD_DIVERGENCE_START_M = 0.10;
+    private static final double HOLD_DIVERGENCE_WINDOW_SECONDS = 1.25;
+    private static final double HOLD_DIVERGENCE_GROWTH_M = 0.10;
+    private static final double HOLD_DIVERGENCE_HISTORY_SECONDS = 8.0;
+    private static final int HOLD_DIVERGENCE_EVENTS_TO_LOCK = 3;
 
     // ============================================================
     // APRILTAG SHOOTING POSITION - CHANGE THESE AFTER TESTING
@@ -177,13 +200,12 @@ public class FullTeleOp extends LinearOpMode {
     // ============================================================
     private DcMotor frontLeft, backLeft, frontRight, backRight, intake;
     private DcMotorEx shooter;
-    private Servo servo0, servo10;
+    private Servo servo0, servo1, servo10;
     private GoBildaPinpointDriver pinpoint;
     private AprilTagProcessor aprilTag;
     private VisionPortal visionPortal;
     private final ElapsedTime runtime = new ElapsedTime();
 
-    private boolean aprilTagShotMode = false;
     private boolean squareWasHeld = false;
 
     // Corrected world pose (field X forward, Y left, heading CCW).
@@ -205,8 +227,10 @@ public class FullTeleOp extends LinearOpMode {
     private boolean holdFaultLatched = false;
     private double holdX, holdY, holdHeadingDeg;
     private double settleStart = -1.0;
-    private double correctionStart = -1.0;
-    private double correctionStartError = 0.0;
+    private double divergenceCheckStart = -1.0;
+    private double divergenceCheckError = 0.0;
+    private int divergenceEvents = 0;
+    private double divergenceHistoryStart = -1.0;
     private double lastHoldFL, lastHoldBL, lastHoldFR, lastHoldBR;
 
     // Vision state.
@@ -238,6 +262,10 @@ public class FullTeleOp extends LinearOpMode {
         servo0 = hardwareMap.get(Servo.class, SERVO0_NAME);
         servo0.setPosition(SERVO0_REST);
 
+        servo1 = hardwareMap.get(Servo.class, SERVO1_NAME);
+        servo1.setDirection(Servo.Direction.REVERSE); // initial test direction
+        servo1.setPosition(SERVO1_REST);
+
         servo10 = hardwareMap.get(Servo.class, SERVO10_NAME);
         servo10.setDirection(Servo.Direction.REVERSE); // opposite direction, as requested
         servo10.setPosition(SERVO10_REST);
@@ -247,14 +275,15 @@ public class FullTeleOp extends LinearOpMode {
         initAprilTag();
 
         telemetry.addLine("FULL TELEOP READY");
-        telemetry.addLine("Left stick drive/strafe; right stick turn; LB precision");
-        telemetry.addLine("L2 intake; R2 shooter; Triangle servo0; Circle servo10");
-        telemetry.addLine("Hold Square = HIVE align; afterwards R2 = 3700 RPM");
+        telemetry.addLine("Left stick drive/strafe; right stick turn; L1 precision 50%");
+        telemetry.addLine("L2 intake; R2 shooter: 3750 RPM; R1 boost: 4200 RPM");
+        telemetry.addLine("Triangle servo0; Circle servo10; D-pad Up servo1 ~10 deg");
+        telemetry.addLine("Hold Square = HIVE align");
         telemetry.addLine("Pinpoint pods physically SWAPPED on X/Y sockets");
         telemetry.addLine("Software odometry swaps raw X and Y counts");
         telemetry.addData("Physical offsets (mm)", "forward pod right %.0f / lateral pod back %.0f",
                 FORWARD_POD_RIGHT_M * 1000.0, STRAFE_POD_BEHIND_M * 1000.0);
-        telemetry.addData("Position Hold", ENABLE_POSITION_HOLD ? "ENABLED - LOW POWER" : "DISABLED");
+        telemetry.addData("Position Hold", ENABLE_POSITION_HOLD ? "ENABLED - MAX 40%" : "DISABLED");
         telemetry.update();
 
         waitForStart();
@@ -274,6 +303,7 @@ public class FullTeleOp extends LinearOpMode {
                 updateIntake();
                 updateShooter();
                 updateServo0();
+                updateServo1();
                 updateServo10();
 
                 telemetry.addLine("--- SOFTWARE-CORRECTED ODOMETRY ---");
@@ -291,6 +321,7 @@ public class FullTeleOp extends LinearOpMode {
         } finally {
             stopAllMotors();
             servo0.setPosition(SERVO0_REST);
+            servo1.setPosition(SERVO1_REST);
             servo10.setPosition(SERVO10_REST);
             if (visionPortal != null) visionPortal.close();
         }
@@ -397,7 +428,6 @@ public class FullTeleOp extends LinearOpMode {
                         Math.abs(gamepad1.right_stick_x) > STICK_DEADZONE;
 
         if (squareHeld) {
-            aprilTagShotMode = true;
             resetPositionHold();
             runAprilTagAlignment();
             squareWasHeld = true;
@@ -411,6 +441,8 @@ public class FullTeleOp extends LinearOpMode {
 
         if (sticksMoving) {
             manualDriveSeen = true;
+            divergenceEvents = 0;
+            divergenceHistoryStart = -1.0;
             resetPositionHold(); // immediately give control to the driver
             runManualDrive();
         } else if (ENABLE_POSITION_HOLD &&
@@ -440,13 +472,15 @@ public class FullTeleOp extends LinearOpMode {
     }
 
     // ============================================================
-    // POSITION HOLD - LOW POWER, DAMPED, WITH STOP CONDITIONS
+    // POSITION HOLD - DAMPED RECOVERY, SOFT RE-ANCHOR, FAULT CHECK
     // ============================================================
     private void runOdometryHold() {
         if (!correctedOdoReady) {
+            // Temporary sensor interruption: stop immediately, then capture
+            // a fresh target after localization is ready and settled again.
             stopDrive();
-            holdFaultLatched = true;
-            telemetry.addData("Hold", "SAFETY STOP: corrected odometry not ready");
+            resetPositionHold();
+            telemetry.addData("Hold", "PAUSED: odometry not ready");
             return;
         }
 
@@ -462,82 +496,107 @@ public class FullTeleOp extends LinearOpMode {
                 !Double.isFinite(hdg) || !Double.isFinite(vx) ||
                 !Double.isFinite(vy) || !Double.isFinite(vHeading)) {
             stopDrive();
-            holdFaultLatched = true;
-            telemetry.addData("Hold", "FAULT: Invalid sensor data");
+            resetPositionHold();
+            telemetry.addData("Hold", "PAUSED: invalid sensor data");
             return;
         }
 
         if (holdFaultLatched) {
             stopDrive();
-            telemetry.addData("Hold", "STOPPED: move stick to reset");
+            telemetry.addData("Hold", "SAFETY STOP: moving away from target; move stick to reset");
             return;
         }
 
-        // Do not capture a hold target while the robot is still coasting.
+        // Wait for the robot to come to rest after the driver releases the
+        // sticks, before capturing the stationary position to defend.
         if (!holdTargetValid) {
             double speed = Math.hypot(vx, vy);
             if (speed > HOLD_CAPTURE_MAX_SPEED_MPS ||
                     Math.abs(vHeading) > HOLD_CAPTURE_MAX_TURN_DPS) {
                 settleStart = -1.0;
                 stopDrive();
-                telemetry.addData("Hold", "WAITING TO SETTLE");
+                telemetry.addData("Hold", "WAITING FOR ROBOT TO SETTLE");
                 return;
             }
             if (settleStart < 0.0) settleStart = now;
             if (now - settleStart < HOLD_SETTLE_SECONDS) {
                 stopDrive();
-                telemetry.addData("Hold", "SETTLING");
+                telemetry.addData("Hold", "SETTLING before capture");
                 return;
             }
             holdX = x;
             holdY = y;
             holdHeadingDeg = hdg;
             holdTargetValid = true;
-            correctionStart = -1.0;
+            divergenceCheckStart = -1.0;
             stopDrive();
-            telemetry.addData("Hold", "TARGET CAPTURED");
+            telemetry.addData("Hold", "POSITION CAPTURED");
             return;
         }
 
-        double errorX = holdX - x; // field frame, +X forward
-        double errorY = holdY - y; // field frame, +Y left
+        double errorX = holdX - x;  // field frame: forward
+        double errorY = holdY - y;  // field frame: left
         double headingError = normalizeDegrees(holdHeadingDeg - hdg);
         double distanceError = Math.hypot(errorX, errorY);
 
-        if (distanceError > HOLD_MAX_DISPLACEMENT_M ||
-                Math.abs(headingError) > HOLD_MAX_HEADING_ERROR_DEG) {
-            holdFaultLatched = true;
+        // Someone pushed the robot far away. DO NOT chase the old target and
+        // DO NOT permanently lock out position hold. Allow the robot to settle
+        // and automatically capture the new location instead.
+        if (distanceError > HOLD_MAX_RECOVERY_DISTANCE_M ||
+                Math.abs(headingError) > HOLD_MAX_RECOVERY_HEADING_DEG) {
             stopDrive();
-            telemetry.addData("Hold", "SAFETY STOP: displacement too large");
+            resetPositionHold();
+            telemetry.addData("Hold", "LARGE PUSH: stopped; re-anchoring when settled");
+            telemetry.addData("Hold displacement", "%.3f m / %.1f deg",
+                    distanceError, headingError);
             return;
         }
 
         boolean positionGood = distanceError <= HOLD_POSITION_TOLERANCE_M;
         boolean headingGood = Math.abs(headingError) <= HOLD_HEADING_TOLERANCE_DEG;
-        if (positionGood && headingGood) {
-            correctionStart = -1.0;
+        boolean velocityGood = Math.hypot(vx, vy) <= HOLD_STOP_SPEED_MPS &&
+                Math.abs(vHeading) <= HOLD_STOP_TURN_DPS;
+        if (positionGood && headingGood && velocityGood) {
+            divergenceCheckStart = -1.0;
             stopDrive();
-            telemetry.addData("Hold", "IN TOLERANCE");
+            telemetry.addData("Hold", "HOLDING - IN TOLERANCE");
             return;
         }
 
-        // Detect persistent failure or positive-feedback motion and stop.
-        if (correctionStart < 0.0) {
-            correctionStart = now;
-            correctionStartError = distanceError;
-        } else {
-            double correctionElapsed = now - correctionStart;
-            if (correctionElapsed > HOLD_MAX_CORRECTION_SECONDS ||
-                    (correctionElapsed > HOLD_GROWTH_CHECK_SECONDS &&
-                            distanceError > correctionStartError + HOLD_UNEXPECTED_GROWTH_M)) {
-                holdFaultLatched = true;
+        // Only treat sustained, substantial growth as a sign of bad feedback.
+        // No fixed 2.5-second timeout: slow but correct recoveries continue.
+        if (distanceError < HOLD_DIVERGENCE_START_M) {
+            divergenceCheckStart = -1.0;
+        } else if (divergenceCheckStart < 0.0) {
+            divergenceCheckStart = now;
+            divergenceCheckError = distanceError;
+        } else if (now - divergenceCheckStart >= HOLD_DIVERGENCE_WINDOW_SECONDS) {
+            if (distanceError > divergenceCheckError + HOLD_DIVERGENCE_GROWTH_M) {
+                if (divergenceHistoryStart < 0.0 ||
+                        now - divergenceHistoryStart > HOLD_DIVERGENCE_HISTORY_SECONDS) {
+                    divergenceHistoryStart = now;
+                    divergenceEvents = 0;
+                }
+                divergenceEvents++;
                 stopDrive();
-                telemetry.addData("Hold", "SAFETY STOP: correction not converging");
+                if (divergenceEvents >= HOLD_DIVERGENCE_EVENTS_TO_LOCK) {
+                    holdFaultLatched = true;
+                    telemetry.addData("Hold", "SAFETY STOP: repeated divergence; move stick to reset");
+                } else {
+                    // A single forceful push is NOT a permanent fault.
+                    resetPositionHold();
+                    telemetry.addData("Hold", "PAUSED after unexpected motion; re-anchoring");
+                }
                 return;
             }
+            // Reassess on a fresh window so a slowly converging correction
+            // does not get incorrectly latched as a fault.
+            divergenceCheckStart = now;
+            divergenceCheckError = distanceError;
         }
 
-        // Rotate the FIELD-frame translation error and velocity into ROBOT axes.
+        // Convert error and velocity from FIELD to ROBOT axes. These signs
+        // must agree with the working manual mecanum drive directions.
         double rad = Math.toRadians(hdg);
         double cos = Math.cos(rad);
         double sin = Math.sin(rad);
@@ -546,30 +605,34 @@ public class FullTeleOp extends LinearOpMode {
         double forwardVelocity = vx * cos + vy * sin;
         double rightVelocity = vx * sin - vy * cos;
 
-        // Damped proportional control. Signs must match the tested manual drive.
         double drive = Range.clip(
                 HOLD_TRANSLATION_KP * forwardError - HOLD_TRANSLATION_KD * forwardVelocity,
                 -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
         double strafeRight = Range.clip(
                 HOLD_TRANSLATION_KP * rightError - HOLD_TRANSLATION_KD * rightVelocity,
                 -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
-        // Pinpoint heading is CCW positive; drive mixer turnRight is CW positive.
+        // IMU positive heading is CCW; mixer turnRight is clockwise positive.
         double turnRight = Range.clip(
                 -HOLD_HEADING_KP * headingError + HOLD_HEADING_KD * vHeading,
                 -HOLD_MAX_TURN, HOLD_MAX_TURN);
 
-        // Suppress unnecessary axis correction close to the target.
+        // Suppress proportional buzzing inside the tolerance, but still
+        // damp remaining motion before declaring the robot settled.
         if (positionGood) {
-            drive = 0.0;
-            strafeRight = 0.0;
+            drive = Range.clip(-HOLD_TRANSLATION_KD * forwardVelocity,
+                    -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
+            strafeRight = Range.clip(-HOLD_TRANSLATION_KD * rightVelocity,
+                    -HOLD_MAX_TRANSLATION, HOLD_MAX_TRANSLATION);
         }
-        if (headingGood) turnRight = 0.0;
+        if (headingGood) {
+            turnRight = Range.clip(HOLD_HEADING_KD * vHeading,
+                    -HOLD_MAX_TURN, HOLD_MAX_TURN);
+        }
 
         setHoldMecanum(drive, strafeRight, turnRight);
-        telemetry.addData("Hold", "CORRECTING (limited to 12%%)");
-        telemetry.addData("Hold distance error", "%.3f m", distanceError);
-        telemetry.addData("Hold heading error", "%.1f deg", headingError);
-        telemetry.addData("Hold commands", "F %.3f R %.3f T %.3f",
+        telemetry.addData("Hold", "CORRECTING (wheel limit 40%%)");
+        telemetry.addData("Hold error", "%.3f m / %.1f deg", distanceError, headingError);
+        telemetry.addData("Hold command", "F %.3f R %.3f T %.3f",
                 drive, strafeRight, turnRight);
     }
 
@@ -577,7 +640,7 @@ public class FullTeleOp extends LinearOpMode {
         holdTargetValid = false;
         holdFaultLatched = false;
         settleStart = -1.0;
-        correctionStart = -1.0;
+        divergenceCheckStart = -1.0;
         resetHoldSlew();
     }
 
@@ -597,7 +660,7 @@ public class FullTeleOp extends LinearOpMode {
             double factor = HOLD_MAX_WHEEL_POWER / max;
             fl *= factor; bl *= factor; fr *= factor; br *= factor;
         }
-        // Limit changes each loop, rather than snapping to the correction power.
+        // Ramp up gradually; 40% is reached only for sufficiently large errors.
         lastHoldFL = slew(lastHoldFL, fl, HOLD_SLEW_PER_LOOP);
         lastHoldBL = slew(lastHoldBL, bl, HOLD_SLEW_PER_LOOP);
         lastHoldFR = slew(lastHoldFR, fr, HOLD_SLEW_PER_LOOP);
@@ -757,24 +820,31 @@ public class FullTeleOp extends LinearOpMode {
     }
 
     private void updateShooter() {
-        double trigger = gamepad1.right_trigger;
-        double rpm;
-        if (aprilTagShotMode) {
-            rpm = trigger > TRIGGER_DEADZONE ? APRILTAG_SHOOTER_RPM : 0.0;
-        } else {
-            double adjusted = trigger < TRIGGER_DEADZONE ? 0.0 :
-                    (trigger - TRIGGER_DEADZONE) / (1.0 - TRIGGER_DEADZONE);
-            rpm = adjusted * SHOOTER_MAX_RPM;
-        }
-        shooter.setVelocity((rpm / 60.0) * SHOOTER_TICKS_PER_REV);
-        double actual = Math.abs(shooter.getVelocity()) * 60.0 / SHOOTER_TICKS_PER_REV;
-        telemetry.addData("Shooter mode", aprilTagShotMode ? "3700-RPM SHOT MODE" : "ANALOG R2");
-        telemetry.addData("Shooter RPM", "target %.0f / actual %.0f", rpm, actual);
+        // R1 changes the shooter preset while HELD. Square does not change it.
+        double selectedRPM = gamepad1.right_bumper
+                ? SHOOTER_R1_RPM : SHOOTER_DEFAULT_RPM;
+        // R2 is an ON/OFF enable, not a proportional throttle.
+        boolean shooterEnabled = gamepad1.right_trigger > TRIGGER_DEADZONE;
+        double commandedRPM = shooterEnabled ? selectedRPM : 0.0;
+        shooter.setVelocity(commandedRPM * SHOOTER_TICKS_PER_REV / 60.0);
+        double actualRPM = Math.abs(shooter.getVelocity()) * 60.0 / SHOOTER_TICKS_PER_REV;
+        telemetry.addData("Shooter preset", "%.0f RPM (%s)", selectedRPM,
+                gamepad1.right_bumper ? "R1 BOOST" : "DEFAULT");
+        telemetry.addData("Shooter R2", "%.2f (%s)", gamepad1.right_trigger,
+                shooterEnabled ? "RUN" : "OFF");
+        telemetry.addData("Shooter RPM", "target %.0f / actual %.0f", commandedRPM, actualRPM);
     }
 
     private void updateServo0() {
         servo0.setPosition(gamepad1.y ? SERVO0_PRESSED : SERVO0_REST);
         telemetry.addData("Servo0 (Triangle)", gamepad1.y ? "ACTUATED" : "REST");
+    }
+
+    private void updateServo1() {
+        // PS5 D-pad Up: move servo1 ~10 degrees while held, return on release.
+        boolean actuated = gamepad1.dpad_up;
+        servo1.setPosition(actuated ? SERVO1_PRESSED : SERVO1_REST);
+        telemetry.addData("Servo1 (D-pad Up)", actuated ? "TEST +10 DEG" : "REST");
     }
 
     private void updateServo10() {
