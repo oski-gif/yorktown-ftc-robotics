@@ -30,6 +30,7 @@ import java.util.List;
  * L2 = intake; hold R2 = 3750 RPM shooter (R1 boosts target to 4200 RPM).
  * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
  * D-pad Up = servo1 (~10-degree test movement while held).
+ * D-pad Left/Right = one-tap, 0.23 m relative lateral movement using odometry.
  * Hold Square = AprilTag HIVE alignment (releasing restores manual/hold).
  * At neutral sticks, Pinpoint position hold engages after the robot settles.
  *
@@ -138,13 +139,25 @@ public class FullTeleOp extends LinearOpMode {
 
     // Small changes are treated as noise. A small velocity must also be reached
     // before hold reports that the robot is fully settled.
-    private static final double HOLD_POSITION_TOLERANCE_M = 0.025;
-    private static final double HOLD_HEADING_TOLERANCE_DEG = 2.5;
+    private static final double HOLD_POSITION_TOLERANCE_M = 0.035;
+    private static final double HOLD_HEADING_TOLERANCE_DEG = 3.0;
     private static final double HOLD_STOP_SPEED_MPS = 0.035;
     private static final double HOLD_STOP_TURN_DPS = 4.0;
     private static final double HOLD_SETTLE_SECONDS = 0.40;
     private static final double HOLD_CAPTURE_MAX_SPEED_MPS = 0.045;
     private static final double HOLD_CAPTURE_MAX_TURN_DPS = 5.0;
+
+    // ============================================================
+    // D-PAD ODOMETRY STRAFE - ADJUST DISTANCE HERE
+    // ============================================================
+    // One NEW D-pad Left/Right press moves 0.23 m to that side relative
+    // to the ROBOT'S heading at the moment of the press (not field axes).
+    // A held button cannot repeatedly queue movements.
+    private static final double DPAD_STRAFE_DISTANCE_M = 0.23;
+    // Tighter than ordinary 3.5 cm position hold for repeatable moves.
+    private static final double DPAD_STRAFE_TOLERANCE_M = 0.020;
+    // End a blocked/unachievable movement rather than driving indefinitely.
+    private static final double DPAD_STRAFE_TIMEOUT_SEC = 3.0;
 
     // Large manual pushes are NOT treated as permanent faults. Rather than
     // chasing the old position across the field, stop and re-anchor after
@@ -222,6 +235,13 @@ public class FullTeleOp extends LinearOpMode {
     private String odoMessage = "Not initialized";
     private boolean manualDriveSeen = false;
 
+    // Edge detection for D-pad lateral commands (one move per press).
+    private boolean dpadLeftWasHeld = false;
+    private boolean dpadRightWasHeld = false;
+    private boolean dpadStrafeActive = false;
+    private double dpadStrafeStartTime = -1.0;
+    private String dpadStrafeLabel = "";
+
     // Position-hold state (target is captured only after settling).
     private boolean holdTargetValid = false;
     private boolean holdFaultLatched = false;
@@ -278,6 +298,7 @@ public class FullTeleOp extends LinearOpMode {
         telemetry.addLine("Left stick drive/strafe; right stick turn; L1 precision 50%");
         telemetry.addLine("L2 intake; R2 shooter: 3750 RPM; R1 boost: 4200 RPM");
         telemetry.addLine("Triangle servo0; Circle servo10; D-pad Up servo1 ~10 deg");
+        telemetry.addLine("D-pad Left/Right = strafe 0.23 m (one move per press)");
         telemetry.addLine("Hold Square = HIVE align");
         telemetry.addLine("Pinpoint pods physically SWAPPED on X/Y sockets");
         telemetry.addLine("Software odometry swaps raw X and Y counts");
@@ -418,7 +439,7 @@ public class FullTeleOp extends LinearOpMode {
     }
 
     // ============================================================
-    // DRIVE PRIORITY: SQUARE > MANUAL > POSITION HOLD
+    // DRIVE PRIORITY: SQUARE > MANUAL > D-PAD MOVE > POSITION HOLD
     // ============================================================
     private void updateDriveControl() {
         boolean squareHeld = gamepad1.x;
@@ -427,8 +448,15 @@ public class FullTeleOp extends LinearOpMode {
                         Math.abs(gamepad1.left_stick_y) > STICK_DEADZONE ||
                         Math.abs(gamepad1.right_stick_x) > STICK_DEADZONE;
 
+        // Trigger on the rising edge ONLY. Holding a D-pad direction cannot
+        // continuously add more 23 cm segments.
+        boolean leftPressed = gamepad1.dpad_left && !dpadLeftWasHeld;
+        boolean rightPressed = gamepad1.dpad_right && !dpadRightWasHeld;
+        dpadLeftWasHeld = gamepad1.dpad_left;
+        dpadRightWasHeld = gamepad1.dpad_right;
+
         if (squareHeld) {
-            resetPositionHold();
+            resetPositionHold(); // also cancels an ongoing D-pad move
             runAprilTagAlignment();
             squareWasHeld = true;
             return;
@@ -439,19 +467,67 @@ public class FullTeleOp extends LinearOpMode {
         }
         squareWasHeld = false;
 
+        // Any real joystick command interrupts an in-progress 23 cm move.
         if (sticksMoving) {
             manualDriveSeen = true;
             divergenceEvents = 0;
             divergenceHistoryStart = -1.0;
-            resetPositionHold(); // immediately give control to the driver
+            resetPositionHold();
             runManualDrive();
-        } else if (ENABLE_POSITION_HOLD &&
+            return;
+        }
+
+        // Accept exactly one direction per loop. The target is always
+        // 23 cm from the robot's CURRENT pose when the button is pressed.
+        if (leftPressed != rightPressed) {
+            if (ENABLE_POSITION_HOLD && correctedOdoReady) {
+                startDpadStrafe(leftPressed ? +1.0 : -1.0);
+            } else {
+                stopDrive();
+                telemetry.addData("D-pad strafe", "IGNORED: odometry not ready");
+                return;
+            }
+        }
+
+        if (ENABLE_POSITION_HOLD &&
                 (!HOLD_REQUIRE_MANUAL_DRIVE_FIRST || manualDriveSeen)) {
             runOdometryHold();
         } else {
             stopDrive();
             telemetry.addData("Drive", "IDLE - use sticks once to arm hold");
         }
+    }
+
+    // ============================================================
+    // RELATIVE 23 CM D-PAD LATERAL MOVEMENT
+    // ============================================================
+    private void startDpadStrafe(double leftSign) {
+        // leftSign = +1 for LEFT; -1 for RIGHT.
+        // Our field frame is X forward, Y left, heading positive CCW.
+        // A robot-relative left vector is (-sin(heading), cos(heading)).
+        if (!Double.isFinite(correctedX) || !Double.isFinite(correctedY) ||
+                !Double.isFinite(correctedHeadingRad)) {
+            stopDrive();
+            telemetry.addData("D-pad strafe", "CANCELLED: invalid odometry");
+            return;
+        }
+
+        resetPositionHold();  // clear previous hold goal and power ramp
+        double lateralDistance = leftSign * DPAD_STRAFE_DISTANCE_M;
+        double heading = correctedHeadingRad;
+
+        holdX = correctedX - Math.sin(heading) * lateralDistance;
+        holdY = correctedY + Math.cos(heading) * lateralDistance;
+        holdHeadingDeg = Math.toDegrees(heading);
+        holdTargetValid = true;
+
+        // Permit D-pad shifts before the driver has moved the sticks once.
+        manualDriveSeen = true;
+        dpadStrafeActive = true;
+        dpadStrafeStartTime = runtime.seconds();
+        dpadStrafeLabel = leftSign > 0 ? "LEFT" : "RIGHT";
+        telemetry.addData("D-pad strafe", "%s %.2f m: RUNNING",
+                dpadStrafeLabel, DPAD_STRAFE_DISTANCE_M);
     }
 
     private void runManualDrive() {
@@ -507,6 +583,17 @@ public class FullTeleOp extends LinearOpMode {
             return;
         }
 
+        // Discrete D-pad moves must not run indefinitely into an obstacle.
+        // On timeout, stop and return to the normal settle/re-anchor behavior.
+        if (dpadStrafeActive &&
+                now - dpadStrafeStartTime > DPAD_STRAFE_TIMEOUT_SEC) {
+            stopDrive();
+            resetPositionHold();
+            telemetry.addData("D-pad strafe", "STOPPED: timeout (%.1f sec)",
+                    DPAD_STRAFE_TIMEOUT_SEC);
+            return;
+        }
+
         // Wait for the robot to come to rest after the driver releases the
         // sticks, before capturing the stationary position to defend.
         if (!holdTargetValid) {
@@ -552,12 +639,22 @@ public class FullTeleOp extends LinearOpMode {
             return;
         }
 
-        boolean positionGood = distanceError <= HOLD_POSITION_TOLERANCE_M;
+        double positionTolerance = dpadStrafeActive
+                ? DPAD_STRAFE_TOLERANCE_M : HOLD_POSITION_TOLERANCE_M;
+        boolean positionGood = distanceError <= positionTolerance;
         boolean headingGood = Math.abs(headingError) <= HOLD_HEADING_TOLERANCE_DEG;
         boolean velocityGood = Math.hypot(vx, vy) <= HOLD_STOP_SPEED_MPS &&
                 Math.abs(vHeading) <= HOLD_STOP_TURN_DPS;
         if (positionGood && headingGood && velocityGood) {
             divergenceCheckStart = -1.0;
+            if (dpadStrafeActive) {
+                String completedDirection = dpadStrafeLabel;
+                dpadStrafeActive = false;
+                dpadStrafeStartTime = -1.0;
+                dpadStrafeLabel = "";
+                telemetry.addData("D-pad strafe", "%s: COMPLETE (within %.0f mm)",
+                        completedDirection, DPAD_STRAFE_TOLERANCE_M * 1000.0);
+            }
             stopDrive();
             telemetry.addData("Hold", "HOLDING - IN TOLERANCE");
             return;
@@ -630,6 +727,10 @@ public class FullTeleOp extends LinearOpMode {
         }
 
         setHoldMecanum(drive, strafeRight, turnRight);
+        if (dpadStrafeActive) {
+            telemetry.addData("D-pad strafe", "%s %.2f m (remaining %.3f m)",
+                    dpadStrafeLabel, DPAD_STRAFE_DISTANCE_M, distanceError);
+        }
         telemetry.addData("Hold", "CORRECTING (wheel limit 40%%)");
         telemetry.addData("Hold error", "%.3f m / %.1f deg", distanceError, headingError);
         telemetry.addData("Hold command", "F %.3f R %.3f T %.3f",
@@ -641,6 +742,9 @@ public class FullTeleOp extends LinearOpMode {
         holdFaultLatched = false;
         settleStart = -1.0;
         divergenceCheckStart = -1.0;
+        dpadStrafeActive = false;
+        dpadStrafeStartTime = -1.0;
+        dpadStrafeLabel = "";
         resetHoldSlew();
     }
 
