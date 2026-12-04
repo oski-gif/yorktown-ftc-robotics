@@ -30,6 +30,7 @@ import java.util.List;
  * L1 = precision drive (30%); normal drive = 80%.
  * L2 = intake; R1 ALONE = shooter at 4100 RPM; R2 ALONE = 3700 RPM.
  * Both R1 and R2 together = shooter stopped (no ambiguous command).
+ * While the shooter is commanded ON, manual turning is 60% as sensitive.
  * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
  * D-pad Up deploys servo1 to ~170 degrees REVERSE and keeps it deployed.
  * D-pad Down returns servo1 to its resting position.
@@ -68,6 +69,9 @@ public class FullTeleOp extends LinearOpMode {
     // ============================================================
     private static final double NORMAL_SPEED = 0.80;
     private static final double PRECISION_SPEED = 0.30;
+    // Applied to the rotation stick ONLY while R1 XOR R2 runs the shooter.
+    // Translation and regular L1 precision remain unchanged.
+    private static final double SHOOTER_TURN_MULTIPLIER = 0.60;
     private static final double STRAFE_CORRECTION = 1.10;
     private static final double STICK_DEADZONE = 0.05;
     private static final double TRIGGER_DEADZONE = 0.05;
@@ -284,6 +288,7 @@ public class FullTeleOp extends LinearOpMode {
         telemetry.addLine("FULL TELEOP READY");
         telemetry.addLine("Left stick drive/strafe; right stick turn; L1 precision 30%");
         telemetry.addLine("L2 intake; R1 ONLY = 4100 RPM; R2 ONLY = 3700 RPM");
+        telemetry.addLine("Shooter running = 60% manual turn sensitivity");
         telemetry.addLine("Both R1 + R2 = shooter OFF");
         telemetry.addLine("Triangle servo0; Circle servo10");
         telemetry.addLine("D-pad Up = deploy servo1; Down = retract servo1");
@@ -492,9 +497,20 @@ public class FullTeleOp extends LinearOpMode {
             right *= scale;
         }
         turnRight = applyDeadzone(turnRight, STICK_DEADZONE);
+
+        // The shooter is ON only when exactly one of R1/R2 is pressed.
+        // Reduce ONLY turning while it is running; don't slow translation.
+        boolean r1Held = gamepad1.right_bumper;
+        boolean r2Held = gamepad1.right_trigger > TRIGGER_DEADZONE;
+        boolean shooterRunning = r1Held != r2Held;
+        if (shooterRunning) {
+            turnRight *= SHOOTER_TURN_MULTIPLIER;
+        }
+
         double speed = gamepad1.left_bumper ? PRECISION_SPEED : NORMAL_SPEED;
         setMecanum(drive, right, turnRight, speed);
         telemetry.addData("Drive", gamepad1.left_bumper ? "MANUAL PRECISION" : "MANUAL NORMAL");
+        telemetry.addData("Turn sensitivity", shooterRunning ? "60% (SHOOTER ON)" : "100%");
     }
 
     // ============================================================
