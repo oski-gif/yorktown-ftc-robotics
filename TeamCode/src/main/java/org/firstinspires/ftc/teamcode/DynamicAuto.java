@@ -46,7 +46,7 @@ public class DynamicAuto extends LinearOpMode {
     // MOVEMENT DISTANCES ARE SIGNED (negative reverses direction):
     // STRAFE: + meters = RIGHT;  - meters = LEFT
     // DRIVE:  + meters = FORWARD; - meters = BACKWARD
-    private static final double STRAFE_DISTANCE_M = +1.25;
+    private static final double STRAFE_DISTANCE_M = -1.25;
     private static final double DRIVE_DISTANCE_M = -2.25;
 
     // TURN BEFORE TRANSLATING (signed degrees):
