@@ -80,8 +80,8 @@ public class FullTeleOp extends LinearOpMode {
     private static final double TRIGGER_DEADZONE = 0.05;
     private static final double SHOOTER_TICKS_PER_REV = 28.0;
     // R1 and R2 are independent shooter options; neither is a throttle.
-    private static final double SHOOTER_R1_RPM = 4200.0;
-    private static final double SHOOTER_R2_RPM = 3800.0;
+    private static final double SHOOTER_R1_RPM = 4250.0;
+    private static final double SHOOTER_R2_RPM = 3900.0;
     private static final double SERVO0_REST = 0.0;
     private static final double SERVO0_PRESSED = 50.0 / 180.0;
 

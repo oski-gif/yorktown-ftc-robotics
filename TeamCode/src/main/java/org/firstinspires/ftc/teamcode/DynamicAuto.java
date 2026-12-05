@@ -35,7 +35,7 @@ public class DynamicAuto extends LinearOpMode {
     // ====================================================================
 
     // SHOOTING
-    private static final double SHOOTER_RPM = 3800.0;
+    private static final double SHOOTER_RPM = 3900.0;
     private static final double SHOOTER_SPINUP_SEC = 2.5;
     private static final double SERVO_FIRE_SEC = 2.5;
 
@@ -49,8 +49,8 @@ public class DynamicAuto extends LinearOpMode {
     // STRAFE: + meters = RIGHT;  - meters = LEFT
     // DRIVE:  + meters = FORWARD; - meters = BACKWARD
     // Your previously tested starting strafe was LEFT, so the default is -1.25.
-    private static final double STRAFE_DISTANCE_M = +1.00;
-    private static final double DRIVE_DISTANCE_M = -2.25;
+    private static final double STRAFE_DISTANCE_M = +0.95;
+    private static final double DRIVE_DISTANCE_M = -2.55;
 
     // NEW: lateral movement inserted 75% through DRIVE_DISTANCE_M.
     // + meters = RIGHT, - meters = LEFT, 0 = skip this intermediate strafe.
