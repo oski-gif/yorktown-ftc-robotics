@@ -34,7 +34,10 @@ import java.util.List;
  * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
  * D-pad Up deploys servo1 to ~170 degrees REVERSE and keeps it deployed.
  * D-pad Down returns servo1 to its resting position.
- * D-pad Left/Right are unassigned.
+ * D-pad LEFT (tap) = strafe 0.23 m RIGHT at 60% using drive encoders.
+ * D-pad RIGHT (tap) = strafe 0.23 m LEFT at 60% using drive encoders.
+ * Manual sticks or Square cancel the shift immediately; 3 s timeout.
+ * These moves do not require Pinpoint hold to be enabled.
  * Create button toggles Pinpoint position hold ON/OFF (default OFF).
  * Hold Square = AprilTag HIVE alignment (releasing restores manual/hold).
  * When hold is enabled and sticks are neutral, Pinpoint holds position.
@@ -77,8 +80,8 @@ public class FullTeleOp extends LinearOpMode {
     private static final double TRIGGER_DEADZONE = 0.05;
     private static final double SHOOTER_TICKS_PER_REV = 28.0;
     // R1 and R2 are independent shooter options; neither is a throttle.
-    private static final double SHOOTER_R1_RPM = 4100.0;
-    private static final double SHOOTER_R2_RPM = 3700.0;
+    private static final double SHOOTER_R1_RPM = 4200.0;
+    private static final double SHOOTER_R2_RPM = 3800.0;
     private static final double SERVO0_REST = 0.0;
     private static final double SERVO0_PRESSED = 50.0 / 180.0;
 
@@ -89,6 +92,20 @@ public class FullTeleOp extends LinearOpMode {
     private static final double SERVO1_DEPLOYED = 170.0 / 180.0;
     private static final double SERVO10_REST = 0.0;
     private static final double SERVO10_PRESSED = 90.0 / 180.0;
+
+    // ============================================================
+    // ONE-TAP D-PAD STRAFE — DRIVE MOTOR ENCODERS (NO PINPOINT REQUIRED)
+    // ============================================================
+    // Intentionally reversed button mapping, as requested:
+    // LEFT button = move RIGHT, RIGHT button = move LEFT.
+    // Uses the same strafe encoder conversion as working DynamicAuto.
+    private static final double DPAD_SHIFT_DISTANCE_M = 0.23;
+    private static final double DPAD_SHIFT_POWER = 0.60;
+    private static final double DPAD_SHIFT_TIMEOUT_SEC = 3.0;
+    private static final int DPAD_SHIFT_TOLERANCE_TICKS = 25;
+    private static final double DRIVE_TICKS_PER_WHEEL_REV = 537.7;
+    private static final double DRIVE_WHEEL_DIAMETER_M = 0.104;
+    private static final double DPAD_STRAFE_ENCODER_MULTIPLIER = 1.10;
 
     // ============================================================
     // SOFTWARE-REWIRED PINPOINT LOCALIZER - ADJUST HERE
@@ -231,6 +248,15 @@ public class FullTeleOp extends LinearOpMode {
     // TeleOp states: all default OFF / resting for every run.
     private boolean positionHoldEnabled = false;
     private boolean createWasHeld = false;
+
+    // A D-pad press initiates a single nonblocking encoder movement.
+    // The mechanisms and telemetry continue updating while it runs.
+    private boolean dpadLeftWasHeld = false;
+    private boolean dpadRightWasHeld = false;
+    private boolean dpadShiftActive = false;
+    private double dpadShiftStartTime = 0.0;
+    private String dpadShiftDirection = "";
+    private final int[] dpadShiftTargets = new int[4];
     private boolean servo1Deployed = false;
 
     // Position-hold state (target is captured only after settling).
@@ -292,6 +318,9 @@ public class FullTeleOp extends LinearOpMode {
         telemetry.addLine("Both R1 + R2 = shooter OFF");
         telemetry.addLine("Triangle servo0; Circle servo10");
         telemetry.addLine("D-pad Up = deploy servo1; Down = retract servo1");
+        telemetry.addLine("Tap D-pad LEFT = 23 cm RIGHT at 60% power");
+        telemetry.addLine("Tap D-pad RIGHT = 23 cm LEFT at 60% power");
+        telemetry.addLine("Move joystick or hold Square to cancel a shift");
         telemetry.addLine("CREATE button = toggle odometry hold (starts OFF)");
         telemetry.addLine("Hold Square = HIVE align");
         telemetry.addLine("Pinpoint pods physically SWAPPED on X/Y sockets");
@@ -437,11 +466,17 @@ public class FullTeleOp extends LinearOpMode {
     // DRIVE PRIORITY: SQUARE > MANUAL > OPTIONAL POSITION HOLD
     // ============================================================
     private void updateDriveControl() {
+        // One-shot button edges. Holding a D-pad direction cannot repeat a move.
+        boolean leftPressed = gamepad1.dpad_left && !dpadLeftWasHeld;
+        boolean rightPressed = gamepad1.dpad_right && !dpadRightWasHeld;
+        dpadLeftWasHeld = gamepad1.dpad_left;
+        dpadRightWasHeld = gamepad1.dpad_right;
+
         // Detect ONLY a NEW CREATE button press. Holding cannot toggle repeatedly.
         boolean createHeld = gamepad1.share;
         if (createHeld && !createWasHeld) {
+            if (dpadShiftActive) finishDpadShift("CANCELLED: CREATE");
             positionHoldEnabled = !positionHoldEnabled;
-            // Cancel any old target, velocity slew, or fault on either toggle.
             resetPositionHold();
             stopDrive();
         }
@@ -454,6 +489,7 @@ public class FullTeleOp extends LinearOpMode {
                         Math.abs(gamepad1.right_stick_x) > STICK_DEADZONE;
 
         if (squareHeld) {
+            if (dpadShiftActive) finishDpadShift("CANCELLED: SQUARE");
             // Vision alignment is independent from the odometry hold toggle.
             resetPositionHold();
             runAprilTagAlignment();
@@ -467,7 +503,8 @@ public class FullTeleOp extends LinearOpMode {
         squareWasHeld = false;
 
         if (sticksMoving) {
-            // Manual control immediately overrides holding a location.
+            // Manual stick input immediately cancels a D-pad move and hold.
+            if (dpadShiftActive) finishDpadShift("CANCELLED: MANUAL");
             divergenceEvents = 0;
             divergenceHistoryStart = -1.0;
             resetPositionHold();
@@ -475,14 +512,94 @@ public class FullTeleOp extends LinearOpMode {
             return;
         }
 
+        // Don't let position hold override an active encoder strafe.
+        if (dpadShiftActive) {
+            updateDpadShift();
+            return;
+        }
+
+        // Exactly one fresh arrow press starts the requested opposite strafe.
+        if (leftPressed != rightPressed) {
+            // Left arrow -> RIGHT (+); Right arrow -> LEFT (-).
+            startDpadShift(leftPressed ? +1.0 : -1.0);
+            return;
+        }
+
         if (positionHoldEnabled) {
-            // Capture a new position AFTER the robot settles; no extra
-            // joystick movement is required after enabling the toggle.
+            // Capture a new hold position after the shift finishes and settles.
             runOdometryHold();
         } else {
             stopDrive();
             telemetry.addData("Drive", "IDLE - odometry hold OFF");
         }
+    }
+
+    // ============================================================
+    // D-PAD LATERAL MOVEMENT (MOTOR ENCODERS; DOES NOT BLOCK TELEOP)
+    // ============================================================
+    private void startDpadShift(double rightSign) {
+        resetPositionHold(); // Position hold must not fight this move.
+        stopDrive();
+
+        // Convert a robot-relative movement to signed wheel encoder targets.
+        double metersRight = rightSign * DPAD_SHIFT_DISTANCE_M;
+        int ticks = (int) Math.round(metersRight
+                * DPAD_STRAFE_ENCODER_MULTIPLIER
+                / (Math.PI * DRIVE_WHEEL_DIAMETER_M)
+                * DRIVE_TICKS_PER_WHEEL_REV);
+
+        DcMotor[] motors = {frontLeft, backLeft, frontRight, backRight};
+        // Matches the working DynamicAuto: positive strafe = right.
+        int[] deltas = {+ticks, -ticks, -ticks, +ticks};
+        for (int i = 0; i < motors.length; i++) {
+            dpadShiftTargets[i] = motors[i].getCurrentPosition() + deltas[i];
+            motors[i].setTargetPosition(dpadShiftTargets[i]);
+        }
+        for (DcMotor motor : motors) {
+            motor.setMode(DcMotor.RunMode.RUN_TO_POSITION);
+            motor.setPower(DPAD_SHIFT_POWER);
+        }
+
+        dpadShiftActive = true;
+        dpadShiftStartTime = runtime.seconds();
+        dpadShiftDirection = rightSign > 0 ? "RIGHT" : "LEFT";
+        telemetry.addData("D-pad shift", "MOVING %s %.2f m at %.0f%%",
+                dpadShiftDirection, DPAD_SHIFT_DISTANCE_M, DPAD_SHIFT_POWER * 100.0);
+    }
+
+    private void updateDpadShift() {
+        DcMotor[] motors = {frontLeft, backLeft, frontRight, backRight};
+        boolean reached = true;
+        for (int i = 0; i < motors.length; i++) {
+            if (Math.abs(dpadShiftTargets[i] - motors[i].getCurrentPosition())
+                    > DPAD_SHIFT_TOLERANCE_TICKS) {
+                reached = false;
+            }
+        }
+
+        if (reached) {
+            finishDpadShift("COMPLETE");
+        } else if (runtime.seconds() - dpadShiftStartTime >= DPAD_SHIFT_TIMEOUT_SEC) {
+            finishDpadShift("TIMEOUT - STOPPED");
+        } else {
+            telemetry.addData("D-pad shift", "%s %.2f m: RUNNING (%.1f sec)",
+                    dpadShiftDirection, DPAD_SHIFT_DISTANCE_M,
+                    runtime.seconds() - dpadShiftStartTime);
+        }
+    }
+
+    private void finishDpadShift(String reason) {
+        if (!dpadShiftActive) return;
+        // Stop BEFORE changing motor mode. Manual mecanum needs RUN_USING_ENCODER.
+        stopDrive();
+        DcMotor[] motors = {frontLeft, backLeft, frontRight, backRight};
+        for (DcMotor motor : motors) {
+            motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        }
+        dpadShiftActive = false;
+        resetPositionHold();
+        telemetry.addData("D-pad shift", "%s: %s", dpadShiftDirection, reason);
+        dpadShiftDirection = "";
     }
 
     private void runManualDrive() {
@@ -980,6 +1097,9 @@ public class FullTeleOp extends LinearOpMode {
     }
 
     private void stopAllMotors() {
+        if (dpadShiftActive) {
+            finishDpadShift("STOPPED");
+        }
         stopDrive();
         intake.setPower(0.0);
         shooter.setVelocity(0.0);

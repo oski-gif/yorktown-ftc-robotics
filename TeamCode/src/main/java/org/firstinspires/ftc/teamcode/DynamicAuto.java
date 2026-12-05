@@ -17,9 +17,11 @@ import com.qualcomm.robotcore.util.ElapsedTime;
  *  2. Hold servo0 actuated for 2.5 seconds, shooter still running.
  *  3. Retract servo0 and stop the shooter.
  *  4. Apply optional turnOffset (0 degrees by default).
- *  5. Strafe 1.25 meters right.
- *  6. Drive 2.25 meters backward.
- *  7. Stop and idle through the end of the 30-second autonomous.
+ *  5. Strafe 1.25 meters LEFT (adjustable signed distance).
+ *  6. Drive first 75% of the backward movement, then STOP.
+ *  7. Strafe intermediateLateral (+RIGHT / -LEFT), then STOP.
+ *  8. Complete the remaining 25% of the backward movement.
+ *  9. Stop and idle through the end of the 30-second autonomous.
  *
  * IMPORTANT: Drive-encoder distances and turns are estimates. They cannot
  * correct wheel slip or heading drift. Measure actual travel on a clear
@@ -33,7 +35,7 @@ public class DynamicAuto extends LinearOpMode {
     // ====================================================================
 
     // SHOOTING
-    private static final double SHOOTER_RPM = 3700.0;
+    private static final double SHOOTER_RPM = 3800.0;
     private static final double SHOOTER_SPINUP_SEC = 2.5;
     private static final double SERVO_FIRE_SEC = 2.5;
 
@@ -46,8 +48,14 @@ public class DynamicAuto extends LinearOpMode {
     // MOVEMENT DISTANCES ARE SIGNED (negative reverses direction):
     // STRAFE: + meters = RIGHT;  - meters = LEFT
     // DRIVE:  + meters = FORWARD; - meters = BACKWARD
-    private static final double STRAFE_DISTANCE_M = -1.25;
+    // Your previously tested starting strafe was LEFT, so the default is -1.25.
+    private static final double STRAFE_DISTANCE_M = +1.00;
     private static final double DRIVE_DISTANCE_M = -2.25;
+
+    // NEW: lateral movement inserted 75% through DRIVE_DISTANCE_M.
+    // + meters = RIGHT, - meters = LEFT, 0 = skip this intermediate strafe.
+    // Start at 0.0 so the change doesn't add unexpected lateral travel.
+    private static final double intermediateLateral = +0.15;
 
     // TURN BEFORE TRANSLATING (signed degrees):
     // +10 = turn LEFT 10 degrees (counterclockwise)
@@ -132,6 +140,8 @@ public class DynamicAuto extends LinearOpMode {
         telemetry.addData("Turn offset", "%+.1f deg (+ LEFT / - RIGHT)", turnOffset);
         telemetry.addData("Strafe", "%+.2f m (+ RIGHT / - LEFT)", STRAFE_DISTANCE_M);
         telemetry.addData("Drive", "%+.2f m (+ FORWARD / - BACK)", DRIVE_DISTANCE_M);
+        telemetry.addData("Intermediate lateral", "%+.2f m (+ RIGHT / - LEFT)", intermediateLateral);
+        telemetry.addData("Backward split", "75%, lateral, then 25%");
         telemetry.addData("Auto length", "%.1f s", AUTO_DURATION_SEC);
         telemetry.update();
 
@@ -191,17 +201,38 @@ public class DynamicAuto extends LinearOpMode {
                 sequenceOK = waitForSeconds(WAIT_AFTER_STRAFE_SEC, "WAIT AFTER STRAFE");
             }
 
-            // STEP 6: + DRIVE_DISTANCE_M goes forward; negative goes back.
-            if (sequenceOK && Math.abs(DRIVE_DISTANCE_M) > 0.0001) {
-                int ticks = metersToTicks(
-                        DRIVE_DISTANCE_M * DRIVE_ENCODER_MULTIPLIER);
+            // STEP 6: travel the FIRST 75% of the signed forward/backward distance.
+            // Example: -2.25 m => -1.6875 m here and -0.5625 m after the strafe.
+            double firstDriveDistance = DRIVE_DISTANCE_M * 0.75;
+            double finalDriveDistance = DRIVE_DISTANCE_M - firstDriveDistance;
+            if (sequenceOK && Math.abs(firstDriveDistance) > 0.0001) {
+                int ticks = metersToTicks(firstDriveDistance * DRIVE_ENCODER_MULTIPLIER);
                 sequenceOK = driveEncoderStep(
-                        "DRIVE (positive=FORWARD)",
+                        "DRIVE 75% (positive=FORWARD)",
                         ticks, ticks, ticks, ticks,
                         DRIVE_POWER, DRIVE_TIMEOUT_SEC, DRIVE_TOLERANCE_TICKS);
             }
 
-            // STEP 7: park until the 30-second autonomous period expires.
+            // The encoder-step helper already stops all four wheels before returning.
+            // STEP 7: move LATERALLY (+right, -left), at this intermediate point.
+            if (sequenceOK && Math.abs(intermediateLateral) > 0.0001) {
+                int ticks = metersToTicks(intermediateLateral * STRAFE_ENCODER_MULTIPLIER);
+                sequenceOK = driveEncoderStep(
+                        "INTERMEDIATE LATERAL (positive=RIGHT)",
+                        +ticks, -ticks, -ticks, +ticks,
+                        STRAFE_POWER, STRAFE_TIMEOUT_SEC, DRIVE_TOLERANCE_TICKS);
+            }
+
+            // STEP 8: finish the FINAL 25% of that same signed drive distance.
+            if (sequenceOK && Math.abs(finalDriveDistance) > 0.0001) {
+                int ticks = metersToTicks(finalDriveDistance * DRIVE_ENCODER_MULTIPLIER);
+                sequenceOK = driveEncoderStep(
+                        "DRIVE FINAL 25% (positive=FORWARD)",
+                        ticks, ticks, ticks, ticks,
+                        DRIVE_POWER, DRIVE_TIMEOUT_SEC, DRIVE_TOLERANCE_TICKS);
+            }
+
+            // STEP 9: park until the 30-second autonomous period expires.
             stopDrive();
             telemetry.addData("Auto result", sequenceOK ? "COMPLETE" : "HALTED / TIMED OUT");
             telemetry.update();
