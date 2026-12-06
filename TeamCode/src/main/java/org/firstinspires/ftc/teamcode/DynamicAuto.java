@@ -50,12 +50,12 @@ public class DynamicAuto extends LinearOpMode {
     // DRIVE:  + meters = FORWARD; - meters = BACKWARD
     // Your previously tested starting strafe was LEFT, so the default is -1.25.
     private static final double STRAFE_DISTANCE_M = +0.95;
-    private static final double DRIVE_DISTANCE_M = -2.25;
+    private static final double DRIVE_DISTANCE_M = -2.20;
 
     // NEW: lateral movement inserted 75% through DRIVE_DISTANCE_M.
     // + meters = RIGHT, - meters = LEFT, 0 = skip this intermediate strafe.
     // Start at 0.0 so the change doesn't add unexpected lateral travel.
-    private static final double intermediateLateral = +0.15;
+    private static final double intermediateLateral = +0.11;
 
     // TURN BEFORE TRANSLATING (signed degrees):
     // +10 = turn LEFT 10 degrees (counterclockwise)
@@ -73,7 +73,7 @@ public class DynamicAuto extends LinearOpMode {
     private static final double DRIVE_TICKS_PER_WHEEL_REV = 537.7;
     private static final double WHEEL_DIAMETER_M = 0.104;
 
-    // For straﬁng: increase if robot travels too little; decrease if too far.
+    // For strafing: increase if robot travels too little; decrease if too far.
     private static final double STRAFE_ENCODER_MULTIPLIER = 1.10;
     // Forward and backward share one drive-distance calibration.
     private static final double DRIVE_ENCODER_MULTIPLIER = 1.00;

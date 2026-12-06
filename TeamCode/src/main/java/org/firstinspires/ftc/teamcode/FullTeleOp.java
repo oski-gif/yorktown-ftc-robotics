@@ -27,8 +27,9 @@ import java.util.List;
  * FullTeleOp - FTC SDK 12
  *
  * Manual: left stick = forward/strafe, right stick X = turn.
- * L1 = precision drive (30%); normal drive = 80%.
- * L2 = intake; R1 ALONE = shooter at 4100 RPM; R2 ALONE = 3700 RPM.
+ * Normal drive = 80%; L1 = hold-to-reverse intake (no precision mode).
+ * L2 = intake forward; L1 held = intake REVERSE (overrides L2).
+ * R1 and R2 select the two fixed shooter speeds.
  * Both R1 and R2 together = shooter stopped (no ambiguous command).
  * While the shooter is commanded ON, manual turning is 60% as sensitive.
  * Triangle = servo0 (~50 degrees). Circle = reversed servo10 (~90 degrees).
@@ -71,10 +72,11 @@ public class FullTeleOp extends LinearOpMode {
     // NORMAL DRIVE AND MECHANISMS
     // ============================================================
     private static final double NORMAL_SPEED = 0.80;
-    private static final double PRECISION_SPEED = 0.30;
     // Applied to the rotation stick ONLY while R1 XOR R2 runs the shooter.
-    // Translation and regular L1 precision remain unchanged.
+    // Translation remains unchanged; precision driving is not used.
     private static final double SHOOTER_TURN_MULTIPLIER = 0.60;
+    private static final double INTAKE_FORWARD_POWER = 1.00;
+    private static final double INTAKE_REVERSE_POWER = 1.00;
     private static final double STRAFE_CORRECTION = 1.10;
     private static final double STICK_DEADZONE = 0.05;
     private static final double TRIGGER_DEADZONE = 0.05;
@@ -312,8 +314,9 @@ public class FullTeleOp extends LinearOpMode {
         initAprilTag();
 
         telemetry.addLine("FULL TELEOP READY");
-        telemetry.addLine("Left stick drive/strafe; right stick turn; L1 precision 30%");
-        telemetry.addLine("L2 intake; R1 ONLY = 4100 RPM; R2 ONLY = 3700 RPM");
+        telemetry.addLine("Left stick drive/strafe; right stick turn; normal drive 80%");
+        telemetry.addLine("L2 = intake FORWARD; L1 = intake REVERSE (priority)");
+        telemetry.addLine("R1 ONLY = 4250 RPM; R2 ONLY = 3825 RPM");
         telemetry.addLine("Shooter running = 60% manual turn sensitivity");
         telemetry.addLine("Both R1 + R2 = shooter OFF");
         telemetry.addLine("Triangle servo0; Circle servo10");
@@ -624,9 +627,8 @@ public class FullTeleOp extends LinearOpMode {
             turnRight *= SHOOTER_TURN_MULTIPLIER;
         }
 
-        double speed = gamepad1.left_bumper ? PRECISION_SPEED : NORMAL_SPEED;
-        setMecanum(drive, right, turnRight, speed);
-        telemetry.addData("Drive", gamepad1.left_bumper ? "MANUAL PRECISION" : "MANUAL NORMAL");
+        setMecanum(drive, right, turnRight, NORMAL_SPEED);
+        telemetry.addData("Drive", "MANUAL NORMAL");
         telemetry.addData("Turn sensitivity", shooterRunning ? "60% (SHOOTER ON)" : "100%");
     }
 
@@ -973,9 +975,23 @@ public class FullTeleOp extends LinearOpMode {
     // MECHANISMS
     // ============================================================
     private void updateIntake() {
-        double power = gamepad1.left_trigger > TRIGGER_DEADZONE ? 1.0 : 0.0;
-        intake.setPower(power);
-        telemetry.addData("Intake", "%.0f%%", power * 100.0);
+        // PS5 L1 is hold-to-reverse, for ejecting game pieces or freeing jams.
+        // Reverse has priority if L1 and L2 are held simultaneously.
+        boolean reverseHeld = gamepad1.left_bumper;
+        boolean forwardHeld = gamepad1.left_trigger > TRIGGER_DEADZONE;
+
+        if (reverseHeld) {
+            intake.setPower(-INTAKE_REVERSE_POWER);
+            telemetry.addData("Intake", "REVERSE %.0f%% (L1)",
+                    INTAKE_REVERSE_POWER * 100.0);
+        } else if (forwardHeld) {
+            intake.setPower(INTAKE_FORWARD_POWER);
+            telemetry.addData("Intake", "FORWARD %.0f%% (L2)",
+                    INTAKE_FORWARD_POWER * 100.0);
+        } else {
+            intake.setPower(0.0);
+            telemetry.addData("Intake", "OFF");
+        }
     }
 
     private void updateShooter() {
@@ -986,10 +1002,10 @@ public class FullTeleOp extends LinearOpMode {
         double commandedRPM;
         String mode;
         if (r1Held && !r2Held) {
-            commandedRPM = SHOOTER_R1_RPM;  // 4100 RPM
+            commandedRPM = SHOOTER_R1_RPM;  // 4250 RPM
             mode = "R1 ONLY";
         } else if (r2Held && !r1Held) {
-            commandedRPM = SHOOTER_R2_RPM;  // 3700 RPM
+            commandedRPM = SHOOTER_R2_RPM;  // 3825 RPM
             mode = "R2 ONLY";
         } else {
             // Neither, or both simultaneously: stop the shooter.
